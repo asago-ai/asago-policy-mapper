@@ -17,7 +17,7 @@ from asago_policy_mapper.extract.attribute import (
     ground_and_extract_evidence,
     ground_risk_group,
     ground_variants,
-    synthesize_causal_chain,
+    synthesize_causal_chain_with_status,
 )
 from asago_policy_mapper.extract.calllog import parallel_map_with_calls
 from asago_policy_mapper.extract.index import RiskIndex
@@ -25,6 +25,8 @@ from asago_policy_mapper.extract.merge import _tiebreak_key, merge_matches
 from asago_policy_mapper.extract.models import (
     CONFIDENCE_FOLLOWS_MEASUREMENT,
     RERANKER_CONFIDENCE_SOURCES,
+    CausalProvenanceValue,
+    CausalSynthesisResult,
     ChunkSummary,
     DecisionCallRecord,
     EvidenceSpan,
@@ -36,7 +38,6 @@ from asago_policy_mapper.extract.models import (
     RetrievalStats,
     RiskMatch,
     ScoredCandidate,
-    _CausalChain,
 )
 from asago_policy_mapper.extract.parse import chunk_documents, parse_document
 from asago_policy_mapper.extract.plan import RunPlan, resolve_plan, validate_rrf_min_score
@@ -798,11 +799,14 @@ def _run_expansion(
     return merged, stats
 
 
-def _run_causal_synthesis(merged, chunks, client, config, max_workers, call_collector):
+_CAUSAL_FIELDS = ("threat", "threat_source", "vulnerability", "consequence", "impact")
+
+
+def _run_causal_synthesis(merged, chunks, client, config, max_workers, call_collector) -> list[RiskMatch]:
     chunk_texts = {i: chunks[i].text for i in range(len(chunks))}
 
     def _synthesize_one(risk_match, records):
-        return risk_match.risk_id, synthesize_causal_chain(
+        return risk_match.risk_id, synthesize_causal_chain_with_status(
             risk_match=risk_match,
             chunk_texts=chunk_texts,
             client=client,
@@ -811,7 +815,7 @@ def _run_causal_synthesis(merged, chunks, client, config, max_workers, call_coll
         )
 
     logger.info("Causal synthesis: %d risks", len(merged))
-    results: dict[str, _CausalChain | None] = dict(
+    outcomes: dict[str, CausalSynthesisResult] = dict(
         parallel_map_with_calls(
             merged,
             _synthesize_one,
@@ -820,16 +824,22 @@ def _run_causal_synthesis(merged, chunks, client, config, max_workers, call_coll
             counts=_counts_causal,
         )
     )
+    updated: list[RiskMatch] = []
     for m in merged:
-        chain = results.get(m.risk_id)
+        outcome = outcomes[m.risk_id]
+        patch: dict[str, Any] = {"causal_status": outcome.status}
+        chain = outcome.chain
         if chain:
-            m.threat = chain.threat or None
-            m.threat_source = chain.threat_source or None
-            m.vulnerability = chain.vulnerability or None
-            m.consequence = chain.consequence or None
-            m.impact = chain.impact or None
-
-    return merged
+            marks: dict[str, CausalProvenanceValue] = {}
+            for field in _CAUSAL_FIELDS:
+                value = getattr(chain, field) or None
+                if value is not None:
+                    patch[field] = value
+                    marks[field] = {"source": "generated"}
+            if marks:
+                patch["causal_provenance"] = {**m.causal_provenance, **marks}
+        updated.append(m.model_copy(update=patch))
+    return updated
 
 
 def _filter_agentic_risks(risks, parsed):
@@ -1149,8 +1159,8 @@ def _run_expansion_stage(merged, risks, chunk_results, ctx: _RunContext, prefilt
     return merged, _EMPTY_EXPANSION_STATS.copy()
 
 
-def _run_causal_synthesis_stage(merged, ctx: _RunContext):
-    """Synthesize causal chains for each merged risk when a client is present."""
+def _run_causal_synthesis_stage(merged, ctx: _RunContext) -> list[RiskMatch]:
+    """Synthesize causal chains when planned and a client is present; otherwise stamp disabled status."""
     if ctx.plan.causal_synthesis and ctx.client is not None:
         with timed(ctx.timing, "causal_synthesis_ms"):
             return _run_causal_synthesis(
@@ -1161,7 +1171,11 @@ def _run_causal_synthesis_stage(merged, ctx: _RunContext):
                 ctx.config.max_concurrent,
                 ctx.call_collector,
             )
-    return merged
+    if not ctx.plan.causal_synthesis:
+        status = "disabled_no_grounding" if not ctx.plan.grounding else "disabled_synthesis_off"
+    else:
+        status = "disabled_no_client"
+    return [m.model_copy(update={"causal_status": status}) for m in merged]
 
 
 def _expand_chunk_variants(chunk_results, index) -> list[ChunkResult]:
