@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from pydantic import BaseModel
 
+from asago_policy_mapper.assessors._common import is_local_host
 from asago_policy_mapper.prompts import render_prompt
 from asago_policy_mapper.screening import (
     Answer,
@@ -39,7 +40,7 @@ class LlmJudgeAssessor:
         self.prompt_name = prompt_name
         self.assessor_id = f"llm-judge:{model}:{prompt_name}"
         host = _client_host(client)
-        self.sends_offsite = _offsite_base_url(host)
+        self.sends_offsite = not is_local_host(host)
         self.meta = AssessorMeta(
             assessor_id=self.assessor_id,
             sends_offsite=self.sends_offsite,
@@ -77,13 +78,6 @@ def _client_host(client) -> str | None:
         if isinstance(host, str) and host:
             return host
     return None
-
-
-def _offsite_base_url(host: str | None) -> bool:
-    """Return True unless ``host`` is an explicit loopback address (fail closed on None)."""
-    if host is None:
-        return True
-    return host not in {"localhost", "127.0.0.1", "::1"}
 
 
 def _batch_from_verdicts(

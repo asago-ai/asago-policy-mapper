@@ -10,12 +10,12 @@ import pytest
 from fakes import make_mock_client
 from openai import OpenAI
 
+from asago_policy_mapper.assessors._common import is_local_host
 from asago_policy_mapper.assessors.llm_judge import (
     LlmJudgeAssessor,
     _client_host,
     _JudgeVerdict,
     _JudgeVerdicts,
-    _offsite_base_url,
 )
 from asago_policy_mapper.extract import retrieve
 from asago_policy_mapper.extract.models import LLMCallRecord, ScoredCandidate
@@ -268,11 +268,11 @@ def test_client_host_reads_wrapped_openai_and_loopback_hosts():
 
     assert _client_host(_Stub("http://localhost:11434/v1")) == "localhost"
     assert _client_host(_Stub("https://api.example.com/v1")) == "api.example.com"
-    assert _offsite_base_url(None) is True
-    assert _offsite_base_url("localhost") is False
-    assert _offsite_base_url("127.0.0.1") is False
-    assert _offsite_base_url("::1") is False
-    assert _offsite_base_url("api.example.com") is True
+    assert is_local_host(None) is False
+    assert is_local_host("localhost") is True
+    assert is_local_host("127.0.0.1") is True
+    assert is_local_host("::1") is True
+    assert is_local_host("api.example.com") is False
 
 
 def test_decision_log_prompt_hash_and_custom_question():

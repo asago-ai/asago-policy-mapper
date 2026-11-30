@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Match AIR 2024 risks to Atlas risks using embeddings + manual overrides.
 Generates a cross-mapping YAML file for the mitigation bridge."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -68,8 +69,15 @@ GROUP_MAP: dict[str, list[str]] = {
     "ai-risk-taxonomy-data-privacy-risks": ["ibm-risk-atlas-privacy"],
     "ai-risk-taxonomy-privacy-violations/sensitive-data-combinations": ["ibm-risk-atlas-privacy"],
     "ai-risk-taxonomy-intellectual-property": ["ibm-risk-atlas-intellectual-property"],
-    "ai-risk-taxonomy-specific-types-of-rights": ["ibm-risk-atlas-intellectual-property", "ibm-risk-atlas-societal-impact"],
-    "ai-risk-taxonomy-lack-of-transparency-and-explainability": ["ibm-risk-atlas-explainability", "ibm-risk-atlas-transparency", "ibm-risk-atlas-governance"],
+    "ai-risk-taxonomy-specific-types-of-rights": [
+        "ibm-risk-atlas-intellectual-property",
+        "ibm-risk-atlas-societal-impact",
+    ],
+    "ai-risk-taxonomy-lack-of-transparency-and-explainability": [
+        "ibm-risk-atlas-explainability",
+        "ibm-risk-atlas-transparency",
+        "ibm-risk-atlas-governance",
+    ],
     "ai-risk-taxonomy-legal-and-rights-violations": ["ibm-risk-atlas-legal-compliance"],
     "ai-risk-taxonomy-violation-of-fundamental-rights": ["ibm-risk-atlas-legal-compliance"],
     "ai-risk-taxonomy-other-illegal/unlawful/criminal-activities": ["ibm-risk-atlas-legal-compliance"],
@@ -206,8 +214,7 @@ def main():
 
     sims = cosine_similarity(air_embeddings, atlas_embeddings)
     sim_matrix = {
-        air_ids[i]: {atlas_ids[j]: float(sims[i][j]) for j in range(len(atlas_ids))}
-        for i in range(len(air_ids))
+        air_ids[i]: {atlas_ids[j]: float(sims[i][j]) for j in range(len(atlas_ids))} for i in range(len(air_ids))
     }
 
     # Build mappings
@@ -263,13 +270,15 @@ def main():
                 predicate = "broad_mappings"
                 score_buckets["broad"] += 1
 
-            entries.append({
-                "air_id": air_id,
-                "atlas_id": target_id,
-                "predicate": predicate,
-                "score": score,
-                "method": method,
-            })
+            entries.append(
+                {
+                    "air_id": air_id,
+                    "atlas_id": target_id,
+                    "predicate": predicate,
+                    "score": score,
+                    "method": method,
+                }
+            )
 
     # Build output YAML in Nexus mapping format
     # Group entries by AIR risk ID

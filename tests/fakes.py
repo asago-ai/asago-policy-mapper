@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
 import openai
+import pytest
 
+from asago_policy_mapper.assessors.replay import context_sha256
 from asago_policy_mapper.extract.models import EvidenceSpan, RetrievalScores, RiskMatch, ScoredCandidate
 from asago_policy_mapper.llm import CallOutcome, LLMConfig, StructuredOutputMode, TokenTracker, create_client
+from asago_policy_mapper.screening import DecisionCase, ProbabilityAnswer
 
 
 def make_candidate(
@@ -159,3 +164,77 @@ def stubbed_llm_client(
     with patch("asago_policy_mapper.llm.OpenAI", lambda **kw: openai.OpenAI(http_client=http_client, **kw)):
         client = create_client(cfg, tracker=tracker, mode=mode)
     return client, requests
+
+
+def make_cases(*risk_ids: str, is_variant_parent: bool = False) -> list[DecisionCase]:
+    """Build ``DecisionCase`` objects for the given risk ids."""
+    return [
+        DecisionCase(
+            risk_id=rid,
+            name=f"Risk {rid}",
+            description=f"Description for {rid}.",
+            is_variant_parent=is_variant_parent,
+        )
+        for rid in risk_ids
+    ]
+
+
+def p_value(p: float) -> ProbabilityAnswer:
+    """Shorthand constructor for ``ProbabilityAnswer(p)``."""
+    return ProbabilityAnswer(p)
+
+
+class FakeClock:
+    """Deterministic monotonic clock advancing by ``step`` seconds per call."""
+
+    def __init__(self, start: float = 100.0, step: float = 0.05):
+        self._now = start
+        self._step = step
+
+    def __call__(self) -> float:
+        value = self._now
+        self._now += self._step
+        return value
+
+
+def load_script_or_skip(name: str) -> Path:
+    """Locate ``scripts/<name>`` (handling mutmut's sandbox) or skip the module."""
+    tests_dir = Path(__file__).resolve().parent
+    for scripts_dir in (tests_dir.parent / "scripts", tests_dir.parent.parent / "scripts"):
+        candidate = scripts_dir / name
+        if candidate.is_file():
+            if str(scripts_dir.parent) not in sys.path:
+                sys.path.append(str(scripts_dir.parent))
+            return candidate
+    pytest.skip("scripts/ is not present in this checkout", allow_module_level=True)
+
+
+def write_jsonl(path: Path, rows: Sequence[dict[str, Any]], *, ensure_ascii: bool = True) -> Path:
+    """Write ``rows`` as newline-delimited UTF-8 JSON to ``path``."""
+    text = "\n".join(json.dumps(r, ensure_ascii=ensure_ascii) for r in rows)
+    path.write_text((text + "\n") if rows else "", encoding="utf-8")
+    return path
+
+
+def fixture_candidate(rid: str) -> dict[str, Any]:
+    """Build a standard prefilter fixture candidate dict."""
+    return {"risk_id": rid, "name": f"Risk {rid}", "description": f"Description for {rid}.", "synthetic": False}
+
+
+def fixture_row(
+    policy: str,
+    context: str,
+    candidate_ids: Sequence[str],
+    grounded: Sequence[str] = (),
+    *,
+    chunk_index: int = 0,
+) -> dict[str, Any]:
+    """Build one prefilter fixture row with computed ``context_sha256``."""
+    return {
+        "policy": policy,
+        "chunk_index": chunk_index,
+        "context": context,
+        "context_sha256": context_sha256(context),
+        "candidates": [fixture_candidate(rid) for rid in candidate_ids],
+        "grounded_ids": list(grounded),
+    }
