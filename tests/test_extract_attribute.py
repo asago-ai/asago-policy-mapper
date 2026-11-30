@@ -32,27 +32,29 @@ from asago_policy_mapper.extract.models import (
     _RiskEvidence,
     _RiskEvidenceList,
 )
-from asago_policy_mapper.llm import LLMConfig, ValidationRetryExhausted, create_client
+from asago_policy_mapper.llm import CallOutcome, LLMConfig, ValidationRetryExhausted, create_client
 from asago_policy_mapper.prompts import render_prompt
 
 
 def test_ground_and_extract_evidence_returns_grounded():
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = MagicMock(
-        items=[
-            MagicMock(
-                risk_id="R-001",
-                grounded=True,
-                confidence="high",
-                quotes=["AI bias was detected in the outputs.", "The model shows systematic bias."],
-            ),
-            MagicMock(
-                risk_id="R-002",
-                grounded=False,
-                confidence="low",
-                quotes=[],
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        MagicMock(
+            items=[
+                MagicMock(
+                    risk_id="R-001",
+                    grounded=True,
+                    confidence="high",
+                    quotes=["AI bias was detected in the outputs.", "The model shows systematic bias."],
+                ),
+                MagicMock(
+                    risk_id="R-002",
+                    grounded=False,
+                    confidence="low",
+                    quotes=[],
+                ),
+            ]
+        )
     )
 
     candidates = [
@@ -109,15 +111,17 @@ def test_ground_and_extract_evidence_empty_candidates():
 
 def test_ground_and_extract_evidence_ignores_unknown_risk_ids():
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = MagicMock(
-        items=[
-            MagicMock(
-                risk_id="R-UNKNOWN",
-                grounded=True,
-                confidence="medium",
-                quotes=["Some quote."],
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        MagicMock(
+            items=[
+                MagicMock(
+                    risk_id="R-UNKNOWN",
+                    grounded=True,
+                    confidence="medium",
+                    quotes=["Some quote."],
+                ),
+            ]
+        )
     )
 
     candidates = [
@@ -142,15 +146,17 @@ def test_ground_and_extract_evidence_ignores_unknown_risk_ids():
 
 def test_ground_and_extract_evidence_skips_empty_quotes():
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = MagicMock(
-        items=[
-            MagicMock(
-                risk_id="R-001",
-                grounded=True,
-                confidence="high",
-                quotes=["Valid quote.", "", "  "],
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        MagicMock(
+            items=[
+                MagicMock(
+                    risk_id="R-001",
+                    grounded=True,
+                    confidence="high",
+                    quotes=["Valid quote.", "", "  "],
+                ),
+            ]
+        )
     )
 
     candidates = [
@@ -185,15 +191,17 @@ def test_ground_and_extract_evidence_captures_call(mock_client):
             cross_encoder_score=0.9,
         ),
     ]
-    mock_client.complete.return_value = _RiskEvidenceList(
-        items=[
-            _RiskEvidence(
-                risk_id="R-001",
-                grounded=True,
-                confidence="high",
-                quotes=["AI systems must avoid bias"],
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        _RiskEvidenceList(
+            items=[
+                _RiskEvidence(
+                    risk_id="R-001",
+                    grounded=True,
+                    confidence="high",
+                    quotes=["AI systems must avoid bias"],
+                ),
+            ]
+        )
     )
 
     collector: list[LLMCallRecord] = []
@@ -226,8 +234,8 @@ def test_ground_and_extract_evidence_no_collector(mock_client):
             cross_encoder_score=0.9,
         ),
     ]
-    mock_client.complete.return_value = _RiskEvidenceList(
-        items=[_RiskEvidence(risk_id="R-001", grounded=True, confidence="high", quotes=["text"])]
+    mock_client.complete.return_value = CallOutcome(
+        _RiskEvidenceList(items=[_RiskEvidence(risk_id="R-001", grounded=True, confidence="high", quotes=["text"])])
     )
 
     result = ground_and_extract_evidence(
@@ -277,7 +285,7 @@ def test_ground_and_extract_evidence_batches_with_sequential_call_ids(mock_clien
             ]
         ),
     ]
-    mock_client.complete.side_effect = batch_responses
+    mock_client.complete.side_effect = [CallOutcome(r) for r in batch_responses]
 
     collector: list[LLMCallRecord] = []
     result = ground_and_extract_evidence(
@@ -323,7 +331,7 @@ def test_ground_and_extract_evidence_batches_five_candidates_size_two(mock_clien
         _RiskEvidenceList(items=[_RiskEvidence(risk_id="R-002", grounded=True, confidence="high", quotes=["q2"])]),
         _RiskEvidenceList(items=[_RiskEvidence(risk_id="R-004", grounded=True, confidence="high", quotes=["q4"])]),
     ]
-    mock_client.complete.side_effect = batch_responses
+    mock_client.complete.side_effect = [CallOutcome(r) for r in batch_responses]
 
     collector: list[LLMCallRecord] = []
     result = ground_and_extract_evidence(
@@ -371,8 +379,8 @@ def test_ground_and_extract_evidence_batch_size_equal_to_count_is_single_call(mo
             cross_encoder_score=0.8,
         ),
     ]
-    mock_client.complete.return_value = _RiskEvidenceList(
-        items=[_RiskEvidence(risk_id="R-000", grounded=True, confidence="high", quotes=["q0"])]
+    mock_client.complete.return_value = CallOutcome(
+        _RiskEvidenceList(items=[_RiskEvidence(risk_id="R-000", grounded=True, confidence="high", quotes=["q0"])])
     )
 
     collector: list[LLMCallRecord] = []
@@ -403,8 +411,8 @@ def test_ground_and_extract_evidence_default_batch_size_is_one_call(mock_client)
         )
         for i in range(4)
     ]
-    mock_client.complete.return_value = _RiskEvidenceList(
-        items=[_RiskEvidence(risk_id="R-000", grounded=True, confidence="high", quotes=["q0"])]
+    mock_client.complete.return_value = CallOutcome(
+        _RiskEvidenceList(items=[_RiskEvidence(risk_id="R-000", grounded=True, confidence="high", quotes=["q0"])])
     )
 
     collector: list[LLMCallRecord] = []
@@ -453,8 +461,8 @@ def test_ground_and_extract_evidence_each_call_carries_only_its_batch(mock_clien
         ),
     ]
     mock_client.complete.side_effect = [
-        _RiskEvidenceList(items=[]),
-        _RiskEvidenceList(items=[]),
+        CallOutcome(_RiskEvidenceList(items=[])),
+        CallOutcome(_RiskEvidenceList(items=[])),
     ]
 
     with patch(
@@ -506,7 +514,7 @@ def test_ground_and_extract_evidence_batch_size_one_splits_per_candidate(mock_cl
         )
         for i in range(3)
     ]
-    mock_client.complete.return_value = _RiskEvidenceList(items=[])
+    mock_client.complete.return_value = CallOutcome(_RiskEvidenceList(items=[]))
 
     collector: list[LLMCallRecord] = []
     ground_and_extract_evidence(
@@ -534,7 +542,7 @@ def test_ground_and_extract_evidence_wire_call_kwargs(mock_client):
             cross_encoder_score=0.8,
         )
     ]
-    mock_client.complete.return_value = _RiskEvidenceList(items=[])
+    mock_client.complete.return_value = CallOutcome(_RiskEvidenceList(items=[]))
 
     ground_and_extract_evidence(
         chunk_text="grounding text",
@@ -566,8 +574,8 @@ def test_ground_and_extract_evidence_ungrounded_verdict_counts_zero(mock_client)
             cross_encoder_score=0.8,
         )
     ]
-    mock_client.complete.return_value = _RiskEvidenceList(
-        items=[_RiskEvidence(risk_id="R-000", grounded=False, confidence="low", quotes=[])]
+    mock_client.complete.return_value = CallOutcome(
+        _RiskEvidenceList(items=[_RiskEvidence(risk_id="R-000", grounded=False, confidence="low", quotes=[])])
     )
 
     collector: list[LLMCallRecord] = []
@@ -598,7 +606,7 @@ def test_ground_and_extract_evidence_records_sane_duration(mock_client):
             cross_encoder_score=0.8,
         )
     ]
-    mock_client.complete.return_value = _RiskEvidenceList(items=[])
+    mock_client.complete.return_value = CallOutcome(_RiskEvidenceList(items=[]))
 
     collector: list[LLMCallRecord] = []
     with patch("asago_policy_mapper.extract.attribute.time.time", side_effect=[1000.0, 1000.25]):
@@ -627,21 +635,23 @@ def _make_chunks(texts: list[str]):
 
 def test_ground_risk_group_returns_grounded():
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = _RiskEvidenceList(
-        items=[
-            _RiskEvidence(
-                risk_id="R-001",
-                grounded=True,
-                confidence="high",
-                quotes=["AI bias was detected."],
-            ),
-            _RiskEvidence(
-                risk_id="R-002",
-                grounded=False,
-                confidence="low",
-                quotes=[],
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        _RiskEvidenceList(
+            items=[
+                _RiskEvidence(
+                    risk_id="R-001",
+                    grounded=True,
+                    confidence="high",
+                    quotes=["AI bias was detected."],
+                ),
+                _RiskEvidence(
+                    risk_id="R-002",
+                    grounded=False,
+                    confidence="low",
+                    quotes=[],
+                ),
+            ]
+        )
     )
 
     chunks = _make_chunks(["Chunk zero text.", "AI bias was detected. Data is clean."])
@@ -726,15 +736,17 @@ def test_ground_risk_group_out_of_range_chunks():
 
 def test_ground_risk_group_ignores_unknown_risk_ids():
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = _RiskEvidenceList(
-        items=[
-            _RiskEvidence(
-                risk_id="R-UNKNOWN",
-                grounded=True,
-                confidence="medium",
-                quotes=["Some evidence."],
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        _RiskEvidenceList(
+            items=[
+                _RiskEvidence(
+                    risk_id="R-UNKNOWN",
+                    grounded=True,
+                    confidence="medium",
+                    quotes=["Some evidence."],
+                ),
+            ]
+        )
     )
 
     chunks = _make_chunks(["Some text with evidence."])
@@ -756,15 +768,17 @@ def test_ground_risk_group_ignores_unknown_risk_ids():
 
 def test_ground_risk_group_skips_empty_quotes():
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = _RiskEvidenceList(
-        items=[
-            _RiskEvidence(
-                risk_id="R-001",
-                grounded=True,
-                confidence="high",
-                quotes=["", "  ", ""],
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        _RiskEvidenceList(
+            items=[
+                _RiskEvidence(
+                    risk_id="R-001",
+                    grounded=True,
+                    confidence="high",
+                    quotes=["", "  ", ""],
+                ),
+            ]
+        )
     )
 
     chunks = _make_chunks(["Chunk text here."])
@@ -790,21 +804,23 @@ def test_ground_risk_group_captures_call(mock_client):
         {"risk_id": "R-001", "risk_name": "Bias", "risk_description": "Model bias risk."},
         {"risk_id": "R-002", "risk_name": "Privacy", "risk_description": "Data privacy risk."},
     ]
-    mock_client.complete.return_value = _RiskEvidenceList(
-        items=[
-            _RiskEvidence(
-                risk_id="R-001",
-                grounded=True,
-                confidence="high",
-                quotes=["Chunk one with bias evidence."],
-            ),
-            _RiskEvidence(
-                risk_id="R-002",
-                grounded=False,
-                confidence="low",
-                quotes=[],
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        _RiskEvidenceList(
+            items=[
+                _RiskEvidence(
+                    risk_id="R-001",
+                    grounded=True,
+                    confidence="high",
+                    quotes=["Chunk one with bias evidence."],
+                ),
+                _RiskEvidence(
+                    risk_id="R-002",
+                    grounded=False,
+                    confidence="low",
+                    quotes=[],
+                ),
+            ]
+        )
     )
 
     collector: list[LLMCallRecord] = []
@@ -886,16 +902,18 @@ def _make_risk_match(risk_id="atlas-bias", chunk_indices=None):
 
 
 def test_synthesize_causal_chain_success(mock_client):
-    mock_client.complete.return_value = _CausalChains(
-        items=[
-            _CausalChain(
-                threat="AI credit scoring discriminates against protected groups",
-                threat_source="Biased training data from historical lending decisions",
-                vulnerability="No fairness auditing of model outputs",
-                consequence="Qualified applicants denied credit",
-                impact="Financial exclusion",
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        _CausalChains(
+            items=[
+                _CausalChain(
+                    threat="AI credit scoring discriminates against protected groups",
+                    threat_source="Biased training data from historical lending decisions",
+                    vulnerability="No fairness auditing of model outputs",
+                    consequence="Qualified applicants denied credit",
+                    impact="Financial exclusion",
+                ),
+            ]
+        )
     )
 
     risk = _make_risk_match(chunk_indices=[0, 2])
@@ -914,16 +932,18 @@ def test_synthesize_causal_chain_success(mock_client):
 
 
 def test_synthesize_causal_chain_empty_strings_return_none(mock_client):
-    mock_client.complete.return_value = _CausalChains(
-        items=[
-            _CausalChain(
-                threat="",
-                threat_source="",
-                vulnerability="",
-                consequence="",
-                impact="",
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        _CausalChains(
+            items=[
+                _CausalChain(
+                    threat="",
+                    threat_source="",
+                    vulnerability="",
+                    consequence="",
+                    impact="",
+                ),
+            ]
+        )
     )
 
     risk = _make_risk_match()
@@ -1030,12 +1050,12 @@ def test_synthesize_causal_chain_non_client_error_propagates(mock_client):
 
 
 def _real_client(handler):
-    """Build the production client stack (structured client -> tracked create -> retry) over a stubbed transport."""
-    config = LLMConfig(base_url="http://localhost:8000/v1", model="test-model", max_retries=1)
+    """Build the production client stack over a stubbed transport."""
+    config = LLMConfig(base_url="http://localhost:8000/v1", model="test-model", max_retries=1, sdk_max_retries=0)
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
     with patch(
         "asago_policy_mapper.llm.OpenAI",
-        lambda **kw: openai.OpenAI(http_client=http_client, max_retries=0, **kw),
+        lambda **kw: openai.OpenAI(http_client=http_client, **kw),
     ):
         return create_client(config)
 
@@ -1101,16 +1121,18 @@ def test_synthesize_causal_chain_real_stack_connection_error_propagates():
 
 
 def test_synthesize_causal_chain_records_call(mock_client):
-    mock_client.complete.return_value = _CausalChains(
-        items=[
-            _CausalChain(
-                threat="Threat",
-                threat_source="Source",
-                vulnerability="Vuln",
-                consequence="Consequence",
-                impact="Impact",
-            ),
-        ]
+    mock_client.complete.return_value = CallOutcome(
+        _CausalChains(
+            items=[
+                _CausalChain(
+                    threat="Threat",
+                    threat_source="Source",
+                    vulnerability="Vuln",
+                    consequence="Consequence",
+                    impact="Impact",
+                ),
+            ]
+        )
     )
 
     risk = _make_risk_match()

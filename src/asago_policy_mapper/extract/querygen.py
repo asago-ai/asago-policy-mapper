@@ -64,6 +64,73 @@ def group_chunks(chunks: list[Chunk], max_group_size: int = 5) -> list[ChunkGrou
     return split
 
 
+def _generate_group_queries(
+    group: ChunkGroup,
+    chunks: list[Chunk],
+    client,
+    model: str,
+    capture_record: bool,
+) -> tuple[ChunkGroup, GeneratedQueries | None, LLMCallRecord | None]:
+    chunk_text = "\n\n".join(chunks[i].text for i in group.chunk_indices)
+    messages = render_prompt("generate_queries", {"chunk_text": chunk_text})
+
+    t0 = time.time()
+    # The stage view is acquired outside the try so a misconfigured stage
+    # name fails loudly instead of degrading into the query-generation fallback.
+    stage_client = client.for_stage("query_gen")
+    try:
+        outcome = stage_client.complete(
+            model=model,
+            response_model=GeneratedQueries,
+            messages=messages,
+        )
+        response = outcome.value
+    except Exception:
+        logger.warning(
+            "Query generation failed for group section=%s chunks=%s, falling back",
+            group.section,
+            group.chunk_indices,
+        )
+        return group, None, None
+    duration_ms = (time.time() - t0) * 1000
+    record = (
+        LLMCallRecord(
+            call_id=f"querygen-{group.chunk_indices[0]}",
+            stage="query_gen",
+            chunk_index=group.chunk_indices[0],
+            risk_ids=[],
+            messages=messages,
+            response={"queries": response.queries},
+            duration_ms=duration_ms,
+            result_summary=f"{len(response.queries)} queries generated",
+            prompt_shortenings=list(outcome.shortenings),
+        )
+        if capture_record
+        else None
+    )
+    return group, response, record
+
+
+def _collect_query_results(
+    group_results: list[tuple[ChunkGroup, GeneratedQueries | None, LLMCallRecord | None]],
+    records: list[LLMCallRecord] | None,
+) -> tuple[list[QueryResult], list[int]]:
+    results: list[QueryResult] = []
+    fallback_indices: list[int] = []
+    for group, response, record in group_results:
+        if record is not None and records is not None:
+            records.append(record)
+        if response is None:
+            fallback_indices.extend(group.chunk_indices)
+            continue
+        results.extend(
+            QueryResult(query=cleaned, chunk_indices=list(group.chunk_indices), section=group.section)
+            for query in response.queries
+            if (cleaned := query.strip())
+        )
+    return results, fallback_indices
+
+
 def generate_queries(
     chunks: list[Chunk],
     groups: list[ChunkGroup],
@@ -74,75 +141,13 @@ def generate_queries(
     max_workers: int = 32,
     return_fallbacks: bool = False,
 ) -> list[QueryResult] | tuple[list[QueryResult], list[int]]:
-    results: list[QueryResult] = []
-    fallback_indices: list[int] = []
-
-    def _process_group(group: ChunkGroup) -> tuple[ChunkGroup, GeneratedQueries | None, LLMCallRecord | None]:
-        chunk_text = "\n\n".join(chunks[i].text for i in group.chunk_indices)
-        messages = render_prompt("generate_queries", {"chunk_text": chunk_text})
-
-        t0 = time.time()
-        # The stage view is acquired outside the try so a misconfigured stage
-        # name fails loudly instead of degrading into the query-generation
-        # fallback.
-        stage_client = client.for_stage("query_gen")
-        try:
-            response = stage_client.complete(
-                model=model,
-                response_model=GeneratedQueries,
-                messages=messages,
-            )
-        except Exception:
-            logger.warning(
-                "Query generation failed for group section=%s chunks=%s, falling back",
-                group.section,
-                group.chunk_indices,
-            )
-            return group, None, None
-        duration_ms = (time.time() - t0) * 1000
-
-        record = (
-            LLMCallRecord(
-                call_id=f"querygen-{group.chunk_indices[0]}",
-                stage="query_gen",
-                chunk_index=group.chunk_indices[0],
-                risk_ids=[],
-                messages=messages,
-                response={"queries": response.queries},
-                duration_ms=duration_ms,
-                result_summary=f"{len(response.queries)} queries generated",
-            )
-            if records is not None
-            else None
-        )
-
-        return group, response, record
-
+    capture_record = records is not None
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_process_group, g): g for g in groups}
-        group_results: list[tuple[ChunkGroup, GeneratedQueries | None, LLMCallRecord | None]] = []
-        for future in as_completed(futures):
-            group_results.append(future.result())
+        futures = [pool.submit(_generate_group_queries, g, chunks, client, model, capture_record) for g in groups]
+        group_results = [future.result() for future in as_completed(futures)]
 
-    # Sort by first chunk index to preserve document order
     group_results.sort(key=lambda gr: gr[0].chunk_indices[0])
-
-    for group, response, record in group_results:
-        if record is not None and records is not None:
-            records.append(record)
-        if response is None:
-            fallback_indices.extend(group.chunk_indices)
-            continue
-        for query in response.queries:
-            if query.strip():
-                results.append(
-                    QueryResult(
-                        query=query.strip(),
-                        chunk_indices=list(group.chunk_indices),
-                        section=group.section,
-                    )
-                )
-
+    results, fallback_indices = _collect_query_results(group_results, records)
     if return_fallbacks:
         return results, fallback_indices
     return results

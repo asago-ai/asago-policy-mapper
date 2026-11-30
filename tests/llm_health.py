@@ -35,7 +35,7 @@ def probe_llm(base_url: str, model: str) -> None:
 
         client = _StructuredClient(probe, mode=StructuredOutputMode.JSON_SCHEMA)
         try:
-            result = client.complete(
+            outcome = client.complete(
                 model=model,
                 response_model=ProbeAnswer,
                 messages=[{"role": "user", "content": "Reply with a short answer to say that you are ready."}],
@@ -43,7 +43,7 @@ def probe_llm(base_url: str, model: str) -> None:
                 temperature=0.0,
                 max_retries=0,
             )
-            if not result.answer.strip():
+            if not outcome.value.answer.strip():
                 raise ValueError("The completion contains no answer.")
         except Exception as exc:
             raise LLMHealthError(f"LLM inference probe failed for {model!r} at {base_url}: {exc}") from exc

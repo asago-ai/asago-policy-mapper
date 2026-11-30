@@ -11,6 +11,7 @@ from asago_policy_mapper.extract.querygen import (
     generate_queries,
     group_chunks,
 )
+from asago_policy_mapper.llm import CallOutcome
 
 
 def test_retrieval_config_query_gen_default_true():
@@ -132,7 +133,7 @@ def _make_mock_client(queries_per_call):
     client = stage_mock_client()
 
     def fake_create(**kwargs):
-        return GeneratedQueries(queries=queries_per_call.pop(0))
+        return CallOutcome(GeneratedQueries(queries=queries_per_call.pop(0)))
 
     client.complete = MagicMock(side_effect=fake_create)
     return client
@@ -163,7 +164,7 @@ def test_generate_queries_empty_list_skips_group():
         Chunk(text="Table of contents page 1", source="doc.pdf", index=0, section="TOC"),
     ]
     groups = [ChunkGroup(chunk_indices=[0], section="TOC")]
-    client = _make_mock_client([[]])
+    client = _make_mock_client([["   ", "\t"]])
 
     results = generate_queries(chunks, groups, client, "test-model")
 
@@ -223,7 +224,7 @@ def test_generate_queries_fallback_on_failure():
         text = "".join(m.get("content", "") for m in msgs if isinstance(m, dict))
         if "Privacy concerns" in text:
             raise Exception("LLM timeout")
-        return GeneratedQueries(queries=["query for B"])
+        return CallOutcome(GeneratedQueries(queries=["query for B"]))
 
     client = stage_mock_client()
     client.complete = MagicMock(side_effect=fail_group_a)
@@ -263,7 +264,7 @@ def _make_prompt_echo_client():
     def fake_create(**kwargs):
         text = "".join(m.get("content", "") for m in kwargs["messages"] if isinstance(m, dict))
         markers = sorted(m for m in ("ALPHA", "BETA") if m in text)
-        return GeneratedQueries(queries=["+".join(markers)])
+        return CallOutcome(GeneratedQueries(queries=["+".join(markers)]))
 
     client.complete = MagicMock(side_effect=fake_create)
     return client

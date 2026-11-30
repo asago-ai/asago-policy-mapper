@@ -1,13 +1,16 @@
 import copy
 import dataclasses
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any, TypeVar, overload
+from typing import Any, Generic, TypeVar, overload
 
 import openai
 from openai import OpenAI
@@ -41,6 +44,8 @@ class SlimModel(BaseModel):
 
 class StructuredOutputError(Exception):
     """Base class for the structured-output client's errors."""
+
+    prompt_shortenings: tuple[dict[str, Any], ...] = ()
 
 
 class IncompleteOutputException(StructuredOutputError):
@@ -132,6 +137,50 @@ def _schema_block(schema: dict[str, Any]) -> str:
 _SAFETY_MARGIN = 64
 _MIN_OUTPUT_TOKENS = 256
 _OUTPUT_TOKEN_PARAMETERS = ("max_tokens", "max_completion_tokens")
+_SDK_MAX_RETRIES_ENV = "POLICY_MAPPER_SDK_MAX_RETRIES"
+_SDK_TIMEOUT_ENV = "POLICY_MAPPER_SDK_TIMEOUT_S"
+
+_EnvT = TypeVar("_EnvT")
+
+
+def _parse_env(
+    name: str,
+    parser: Callable[[str], _EnvT],
+    kind: str,
+    env: Mapping[str, str] | None = None,
+) -> _EnvT | None:
+    """Parse an environment variable, returning None when unset or blank."""
+    raw = (os.environ if env is None else env).get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        return parser(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be {kind}, got {raw!r}") from None
+
+
+def _validate_sdk_max_retries(sdk_max_retries: int | None) -> None:
+    if sdk_max_retries is None:
+        return
+    if isinstance(sdk_max_retries, bool) or not isinstance(sdk_max_retries, int):
+        raise ValueError(f"sdk_max_retries must be an integer, got {sdk_max_retries!r}")
+    if sdk_max_retries < 0:
+        raise ValueError(f"sdk_max_retries must be at least 0, got {sdk_max_retries}")
+
+
+def _validate_sdk_timeout(sdk_timeout_s: float | None) -> None:
+    if sdk_timeout_s is None:
+        return
+    if isinstance(sdk_timeout_s, bool):
+        raise ValueError(f"sdk_timeout_s must be a number, not a boolean, got {sdk_timeout_s!r}")
+    if not math.isfinite(sdk_timeout_s) or sdk_timeout_s <= 0:
+        raise ValueError(f"sdk_timeout_s must be finite and positive, got {sdk_timeout_s}")
+
+
+def _validate_sdk_settings(sdk_max_retries: int | None, sdk_timeout_s: float | None) -> None:
+    """Reject negative/non-integer retries and non-positive/non-finite/bool timeouts."""
+    _validate_sdk_max_retries(sdk_max_retries)
+    _validate_sdk_timeout(sdk_timeout_s)
 
 
 @dataclass
@@ -148,6 +197,8 @@ class LLMConfig:
     service_tier: str | None = None
     max_concurrent: int = 32
     max_context: int = 0
+    sdk_max_retries: int | None = None
+    sdk_timeout_s: float | None = None
 
     def __post_init__(self):
         if self.output_token_parameter not in _OUTPUT_TOKEN_PARAMETERS:
@@ -157,6 +208,22 @@ class LLMConfig:
             self.service_tier = self.service_tier.strip() or None
         if self.max_context > 0 and self.max_tokens >= self.max_context:
             self.max_tokens = self.max_context - _SAFETY_MARGIN - _SCHEMA_OVERHEAD_TOKENS
+        _validate_sdk_settings(self.sdk_max_retries, self.sdk_timeout_s)
+
+
+def _resolve_sdk_settings(
+    config: LLMConfig,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int | None, float | None]:
+    """Resolve SDK transport settings at client build: config value, else env, else None."""
+    sdk_max_retries = config.sdk_max_retries
+    if sdk_max_retries is None:
+        sdk_max_retries = _parse_env(_SDK_MAX_RETRIES_ENV, int, "an integer", env=env)
+    sdk_timeout_s = config.sdk_timeout_s
+    if sdk_timeout_s is None:
+        sdk_timeout_s = _parse_env(_SDK_TIMEOUT_ENV, float, "a number", env=env)
+    _validate_sdk_settings(sdk_max_retries, sdk_timeout_s)
+    return sdk_max_retries, sdk_timeout_s
 
 
 # The pipeline stages a call site can mark its calls with. for_stage rejects
@@ -170,6 +237,30 @@ STAGES = (
     "expansion_grounding",
     "causal_synthesis",
 )
+
+
+@dataclass
+class PromptShortening:
+    """One prompt shortening made to retry after an incomplete output."""
+
+    attempt: int
+    message_index: int
+    chars_before: int
+    chars_after: int
+    sha256_before: str
+    sha256_after: str
+    reason: str = "incomplete_output"
+
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class CallOutcome(Generic[_T]):
+    """Validated completion value plus any prompt shortenings made during retries."""
+
+    value: _T
+    shortenings: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass
@@ -213,11 +304,14 @@ class TokenTracker:
         self,
         kind: str,
         detail: str,
+        counts: dict | None = None,
         stage: str | None = None,
         messages: list | None = None,
     ) -> None:
         with self._lock:
             incident: dict = {"kind": kind, "detail": detail}
+            if counts:
+                incident.update(counts)
             if stage:
                 incident["stage"] = stage
             if messages:
@@ -285,18 +379,22 @@ def create_client(
     config: LLMConfig,
     tracker: TokenTracker | None = None,
     mode: StructuredOutputMode | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> "_StructuredClient":
-    """Build the tracked structured-output chat client used across the mapper.
-
-    ``mode`` defaults to ``JSON_SCHEMA``; the ``POLICY_MAPPER_STRUCTURED_OUTPUT_MODE``
-    environment variable overrides it (one of the ``StructuredOutputMode`` values,
-    e.g. ``json_schema_with_prompt`` for battery comparisons).
-    """
+    """Build the tracked structured-output chat client used across the mapper."""
+    environ = os.environ if env is None else env
     if mode is None:
-        env = os.environ.get("POLICY_MAPPER_STRUCTURED_OUTPUT_MODE")
-        mode = StructuredOutputMode(env) if env else StructuredOutputMode.JSON_SCHEMA
+        raw_mode = environ.get("POLICY_MAPPER_STRUCTURED_OUTPUT_MODE")
+        mode = StructuredOutputMode(raw_mode) if raw_mode else StructuredOutputMode.JSON_SCHEMA
+    sdk_max_retries, sdk_timeout_s = _resolve_sdk_settings(config, env=environ)
     return _StructuredClient(
-        OpenAI(base_url=config.base_url, api_key=config.api_key),
+        OpenAI(
+            base_url=config.base_url,
+            api_key=config.api_key,
+            max_retries=sdk_max_retries if sdk_max_retries is not None else openai.DEFAULT_MAX_RETRIES,
+            timeout=sdk_timeout_s if sdk_timeout_s is not None else openai.DEFAULT_TIMEOUT,
+        ),
         mode=mode,
         tracker=tracker if tracker is not None else TokenTracker(),
         config=config,
@@ -333,7 +431,9 @@ _MIN_USER_MESSAGE_CHARS = 500
 _MAX_TRUNCATION_RETRIES = 3
 
 
-def _truncate_messages(messages: list[dict[str, str]]) -> list[dict[str, str]] | None:
+def _truncate_messages(
+    messages: list[dict[str, str]],
+) -> tuple[list[dict[str, str]], PromptShortening] | None:
     longest_idx = -1
     longest_len = 0
     for i, msg in enumerate(messages):
@@ -346,8 +446,20 @@ def _truncate_messages(messages: list[dict[str, str]]) -> list[dict[str, str]] |
         return None
     truncated = copy.deepcopy(messages)
     new_len = max(int(longest_len * _TRUNCATION_FACTOR), _MIN_USER_MESSAGE_CHARS)
-    truncated[longest_idx]["content"] = truncated[longest_idx]["content"][:new_len]
-    return truncated
+    before = truncated[longest_idx]["content"]
+    after = before[:new_len]
+    truncated[longest_idx]["content"] = after
+    return (
+        truncated,
+        PromptShortening(
+            attempt=0,
+            message_index=longest_idx,
+            chars_before=len(before),
+            chars_after=len(after),
+            sha256_before=hashlib.sha256(before.encode()).hexdigest(),
+            sha256_after=hashlib.sha256(after.encode()).hexdigest(),
+        ),
+    )
 
 
 def _get_output_token_budget(kwargs: dict, config: LLMConfig) -> int:
@@ -388,11 +500,11 @@ def _reduce_output_budget_and_retry(
     kwargs,
     config,
     tracker,
-    original_messages,
+    base_messages,
     new_max: int,
     stage: str | None = None,
 ) -> None:
-    """Reset the messages and lower the output budget for an overflow retry."""
+    """Reset the messages to ``base_messages`` and lower the output budget for an overflow retry."""
     old_max = _get_output_token_budget(kwargs, config)
     parameter = config.output_token_parameter
     logger.info("Context overflow, reducing %s %d -> %d and retrying", parameter, old_max, new_max)
@@ -403,7 +515,7 @@ def _reduce_output_budget_and_retry(
             stage=stage,
             messages=kwargs.get("messages"),
         )
-    kwargs["messages"] = copy.deepcopy(original_messages)
+    kwargs["messages"] = copy.deepcopy(base_messages)
     _set_output_token_budget(kwargs, config, new_max)
     _apply_budget(kwargs, config)
 
@@ -426,47 +538,147 @@ def _build_validation_retry_messages(current_messages, exc: ValidationRetryExhau
     return retry_messages
 
 
-def _retry_with_validation(
-    do_call, kwargs, config, tracker, original_messages, current_messages, max_retries, stage=None
-):
+def _handle_validation_retry(
+    exc: ValidationRetryExhausted,
+    val_attempt: int,
+    max_retries: int,
+    kwargs: dict,
+    config: LLMConfig,
+    tracker: TokenTracker | None,
+    current_messages: list,
+    stage: str | None,
+) -> bool:
+    """Prepare a validation retry and return True, or record exhaustion and return False."""
+    if val_attempt < max_retries:
+        summary = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+        logger.warning(
+            "Structured output validation failed (attempt %d/%d), retrying with fresh messages + error hint: %s",
+            val_attempt + 1,
+            max_retries + 1,
+            summary[:200],
+        )
+        kwargs["messages"] = _build_validation_retry_messages(current_messages, exc)
+        _apply_budget(kwargs, config)
+        return True
+    if tracker:
+        tracker.record_incident(
+            "validation_exhausted",
+            f"Validation retries exhausted: {exc}",
+            stage=stage,
+            messages=kwargs.get("messages"),
+        )
+    return False
+
+
+def _retry_with_validation(do_call, kwargs, config, tracker, current_messages, max_retries, stage=None):
     for val_attempt in range(max_retries + 1):
         try:
             return do_call(kwargs)
         except IncompleteOutputException as e:
             raise _IncompleteOutput(e) from e
         except openai.APIError as e:
-            # Endpoints report context overflow as a 400; reduce the output
-            # budget and retry. Every other API error propagates untouched.
             new_max = _extract_reduced_max_tokens(e)
             if new_max is None or val_attempt >= max_retries:
                 raise
-            _reduce_output_budget_and_retry(kwargs, config, tracker, original_messages, new_max, stage=stage)
-            continue
+            _reduce_output_budget_and_retry(kwargs, config, tracker, current_messages, new_max, stage=stage)
         except ValidationRetryExhausted as e:
-            if val_attempt < max_retries:
-                # A WARNING per structured-output validation retry (with a
-                # truncated error summary) makes retry frequency per endpoint
-                # observable; silence means first-try validation.
-                summary = str(e).splitlines()[0] if str(e) else type(e).__name__
-                logger.warning(
-                    "Structured output validation failed (attempt %d/%d), "
-                    "retrying with fresh messages + error hint: %s",
-                    val_attempt + 1,
-                    max_retries + 1,
-                    summary[:200],
-                )
-                kwargs["messages"] = _build_validation_retry_messages(current_messages, e)
-                _apply_budget(kwargs, config)
-                continue
-            if tracker:
-                tracker.record_incident(
-                    "validation_exhausted",
-                    f"Validation retries exhausted: {e}",
-                    stage=stage,
-                    messages=kwargs.get("messages"),
-                )
-            raise
+            if not _handle_validation_retry(
+                e, val_attempt, max_retries, kwargs, config, tracker, current_messages, stage
+            ):
+                raise
     raise RuntimeError("_retry_with_validation exhausted retries without returning a completion")
+
+
+def _longest_user_message_chars(messages: list[dict[str, str]]) -> int:
+    """Return the character count of the longest user message, 0 when none."""
+    return max(
+        (len(m.get("content", "")) for m in messages if m.get("role") == "user"),
+        default=0,
+    )
+
+
+def _record_truncation_dead_end(
+    tracker: TokenTracker,
+    attempt: int,
+    exhausted: bool,
+    current_messages: list[dict[str, str]],
+    stage: str | None = None,
+) -> None:
+    longest = _longest_user_message_chars(current_messages)
+    if exhausted:
+        detail = (
+            f"Output truncated after {attempt + 1} attempts; the truncation retry budget is "
+            f"exhausted with the longest user message at {longest} chars"
+        )
+    else:
+        detail = f"Output truncated and prompt cannot be shortened further (longest user message: {longest} chars)"
+    tracker.record_incident(
+        "output_truncated",
+        detail,
+        counts={"chars_before": longest},
+        stage=stage,
+        messages=current_messages,
+    )
+
+
+def _log_and_record_shortening(
+    tracker: TokenTracker | None,
+    attempt: int,
+    shortening: PromptShortening,
+    messages: list | None,
+    stage: str | None = None,
+) -> None:
+    logger.info(
+        "Output truncated (attempt %d/%d), retrying with shorter prompt (%d -> %d chars)",
+        attempt + 1,
+        _MAX_TRUNCATION_RETRIES,
+        shortening.chars_before,
+        shortening.chars_after,
+    )
+    if tracker:
+        tracker.record_incident(
+            "output_truncated",
+            f"Output truncated (attempt {attempt + 1}/{_MAX_TRUNCATION_RETRIES}), retrying with shorter "
+            f"prompt ({shortening.chars_before} -> {shortening.chars_after} chars)",
+            counts={"chars_before": shortening.chars_before, "chars_after": shortening.chars_after},
+            stage=stage,
+            messages=messages,
+        )
+
+
+def _attach_shortenings(
+    exc: Exception,
+    shortenings: list[dict[str, Any]],
+    shortenings_out: list[dict[str, Any]] | None,
+) -> None:
+    if not shortenings:
+        return
+    if isinstance(exc, StructuredOutputError):
+        exc.prompt_shortenings = tuple(shortenings)
+    if shortenings_out is not None:
+        shortenings_out.extend(shortenings)
+
+
+def _try_shorten_prompt(
+    current_messages: list[dict[str, str]],
+    attempt: int,
+    kwargs: dict,
+    config: LLMConfig,
+    tracker: TokenTracker | None,
+    stage: str | None,
+) -> tuple[list[dict[str, str]], dict[str, Any]] | None:
+    exhausted = attempt >= _MAX_TRUNCATION_RETRIES
+    shortened = None if exhausted else _truncate_messages(current_messages)
+    if shortened is None:
+        if tracker:
+            _record_truncation_dead_end(tracker, attempt, exhausted, current_messages, stage=stage)
+        return None
+    shorter, shortening = shortened
+    shortening.attempt = attempt + 1
+    _log_and_record_shortening(tracker, attempt, shortening, kwargs.get("messages"), stage=stage)
+    kwargs["messages"] = shorter
+    _apply_budget(kwargs, config)
+    return shorter, asdict(shortening)
 
 
 def _call_with_retry(
@@ -475,61 +687,38 @@ def _call_with_retry(
     config: LLMConfig,
     tracker: TokenTracker | None = None,
     stage: str | None = None,
-) -> tuple:
-    original_messages = copy.deepcopy(kwargs.get("messages", []))
+    shortenings_out: list[dict[str, Any]] | None = None,
+) -> tuple[Any, Any, list[dict[str, Any]]]:
     current_messages = kwargs.get("messages", [])
     max_validation_retries = kwargs.pop("max_retries", config.max_retries)
 
-    incomplete: _IncompleteOutput | None = None
-    for attempt in range(_MAX_TRUNCATION_RETRIES + 1):
+    shortenings: list[dict[str, Any]] = []
+    attempt = 0
+    while True:
         try:
-            return _retry_with_validation(  # type: ignore[no-any-return]
+            result, completion = _retry_with_validation(
                 do_call,
                 kwargs,
                 config,
                 tracker,
-                original_messages,
                 current_messages,
                 max_validation_retries,
                 stage=stage,
             )
+            if shortenings_out is not None:
+                shortenings_out.extend(shortenings)
+            return result, completion, shortenings
         except _IncompleteOutput as e:
-            incomplete = e
-            shorter = _truncate_messages(current_messages)
-            if shorter is None:
-                if tracker:
-                    tracker.record_incident(
-                        "output_truncated",
-                        "Output truncated and prompt cannot be shortened further",
-                        stage=stage,
-                        messages=kwargs.get("messages"),
-                    )
+            shortened = _try_shorten_prompt(current_messages, attempt, kwargs, config, tracker, stage)
+            if shortened is None:
+                _attach_shortenings(e.cause, shortenings, shortenings_out)
                 raise e.cause
-            logger.info(
-                "Output truncated (attempt %d/%d), retrying with shorter prompt", attempt + 1, _MAX_TRUNCATION_RETRIES
-            )
-            if tracker:
-                tracker.record_incident(
-                    "output_truncated",
-                    f"Output truncated (attempt {attempt + 1}/{_MAX_TRUNCATION_RETRIES}), retrying with shorter prompt",
-                    stage=stage,
-                    messages=kwargs.get("messages"),
-                )
-            current_messages = shorter
-            kwargs["messages"] = shorter
-            _apply_budget(kwargs, config)
-    # The truncation budget ran out while the prompt was still shortenable.
-    # Raise the incomplete-output cause, not an internal RuntimeError, so
-    # callers see the endpoint condition that ended the run.
-    if tracker:
-        tracker.record_incident(
-            "output_truncated",
-            f"Output truncated after {_MAX_TRUNCATION_RETRIES + 1} attempts with progressively shorter prompts",
-            stage=stage,
-            messages=kwargs.get("messages"),
-        )
-    assert incomplete is not None
-    raise incomplete.cause
+            current_messages, record = shortened
+            shortenings.append(record)
+            attempt += 1
+        except Exception as exc:
+            _attach_shortenings(exc, shortenings, shortenings_out)
+            raise
 
 
 def _track_completion(tracker: TokenTracker, completion, stage: str | None = None) -> None:
@@ -590,20 +779,33 @@ class _StructuredClient:
         messages: list[dict[str, Any]],
         response_model: type[_ResponseT],
         stage: str | None = None,
+        shortenings_out: list[dict[str, Any]] | None = None,
         **kwargs: Any,
-    ) -> _ResponseT: ...
+    ) -> CallOutcome[_ResponseT]: ...
 
     @overload
-    def complete(self, *, stage: str | None = None, **kwargs: Any) -> Any: ...
+    def complete(
+        self,
+        *,
+        stage: str | None = None,
+        shortenings_out: list[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> CallOutcome[Any]: ...
 
-    def complete(self, *, stage: str | None = None, **kwargs: Any) -> Any:
+    def complete(
+        self,
+        *,
+        stage: str | None = None,
+        shortenings_out: list[dict[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> CallOutcome[Any]:
         """Run a structured completion with configured defaults, retries, and tracking."""
         effective_stage = self.stage if stage is None else stage
         if effective_stage is not None and effective_stage not in STAGES:
             raise ValueError(f"unknown stage {effective_stage!r}: expected one of {', '.join(STAGES)}")
         if self.config is None:
             result, _ = self.create_with_completion(**kwargs)
-            return result
+            return CallOutcome(value=result)
         kwargs.setdefault("temperature", self.config.temperature)
         if self.config.service_tier is not None:
             kwargs.setdefault("service_tier", self.config.service_tier)
@@ -613,16 +815,17 @@ class _StructuredClient:
             extra = kwargs.setdefault("extra_body", {})
             extra.setdefault("top_k", self.config.top_k)
         _apply_budget(kwargs, self.config)
-        result, completion = _call_with_retry(
+        result, completion, shortenings = _call_with_retry(
             lambda call_kwargs: self.create_with_completion(**call_kwargs),
             kwargs,
             self.config,
             tracker=self.tracker,
             stage=effective_stage,
+            shortenings_out=shortenings_out,
         )
         if self.tracker is not None:
             _track_completion(self.tracker, completion, stage=effective_stage)
-        return result
+        return CallOutcome(value=result, shortenings=tuple(shortenings))
 
     def create_with_completion(self, **kwargs: Any) -> tuple[Any, Any]:
         """Return ``(validated_model, raw_completion)`` for a single attempt."""
