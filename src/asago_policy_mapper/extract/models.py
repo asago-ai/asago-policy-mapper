@@ -241,6 +241,15 @@ class DecisionCallRecord(BaseModel):
     synthesized: bool = False
 
 
+class RemovedVariantGroup(BaseModel):
+    """A collapsed variant group that variant grounding removed from the output."""
+
+    parent_id: str
+    stage: Literal["grounding", "expansion"]
+    reason: Literal["no_variant_grounded", "no_parent_evidence"]
+    attempted_variant_ids: list[str]
+
+
 class ExtractionResult(BaseModel):
     version: str = "0.4"
     risks: list[RiskMatch]
@@ -252,6 +261,7 @@ class ExtractionResult(BaseModel):
     llm_calls: list[LLMCallRecord] = []
     grounding_filtered_candidates: list[FilteredCandidate] = []
     decision_calls: list[DecisionCallRecord] | None = Field(default=None, exclude_if=lambda v: v is None)
+    removed_variant_groups: list[RemovedVariantGroup] = Field(default_factory=list, exclude_if=lambda v: not v)
     eval: dict | None = None
 
 

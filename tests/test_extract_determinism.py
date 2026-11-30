@@ -197,10 +197,15 @@ def test_run_variant_grounding_reverse_completion_order_deterministic(monkeypatc
         return {"P2---b": ([_span("vb", chunk_index=1, score=0.9)], "high")}
 
     monkeypatch.setattr(pipeline, "ground_variants", fake_ground_variants)
-    out_rev = pipeline._run_variant_grounding(parents, chunks, variant_map, None, config, [], max_workers=2)
+    out_rev, rem_rev = pipeline._run_variant_grounding(
+        parents, chunks, variant_map, None, config, [], max_workers=2, stage="grounding"
+    )
     gate.set()
-    out_seq = pipeline._run_variant_grounding(parents, chunks, variant_map, None, config, [], max_workers=1)
+    out_seq, rem_seq = pipeline._run_variant_grounding(
+        parents, chunks, variant_map, None, config, [], max_workers=1, stage="grounding"
+    )
     assert [m.model_dump() for m in out_rev] == [m.model_dump() for m in out_seq]
+    assert [r.model_dump() for r in rem_rev] == [r.model_dump() for r in rem_seq]
 
 
 # --- Sibling expansion determinism ---
