@@ -3,7 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _reject_nan(value: float) -> float:
+    """Reject NaN scores: they break deterministic ordering keys."""
+    if value != value:
+        raise ValueError("score must not be NaN")
+    return value
 
 
 class ScoredCandidate(BaseModel):
@@ -49,6 +56,8 @@ class EvidenceSpan(BaseModel):
     sentence_index: int = 0
     cross_encoder_score: float = 0.0
 
+    _reject_nan_score = field_validator("cross_encoder_score")(_reject_nan)
+
 
 class RetrievalScores(BaseModel):
     bm25_rank: int
@@ -73,6 +82,8 @@ class RiskMatch(BaseModel):
     vulnerability: str | None = None
     consequence: str | None = None
     impact: str | None = None
+
+    _reject_nan_confidence = field_validator("confidence")(_reject_nan)
 
 
 class RetrievalStats(BaseModel):
