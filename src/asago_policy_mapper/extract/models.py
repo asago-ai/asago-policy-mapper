@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 
 def _reject_nan(value: float | None) -> float | None:
@@ -65,9 +65,16 @@ class EvidenceSpan(BaseModel):
     document: str
     page: int | None = None
     section: str | None = None
-    chunk_index: int
+    chunk_index: int | None
     sentence_index: int = 0
     cross_encoder_score: float = 0.0
+    verification: Literal["verified", "normalized", "not_found"] | None = None
+    found_chunk_index: int | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def text_length(self) -> int:
+        return len(self.text)
 
     _reject_nan_score = field_validator("cross_encoder_score")(_reject_nan)
 
