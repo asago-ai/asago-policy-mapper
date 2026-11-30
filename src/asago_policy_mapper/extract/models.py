@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
+from typing_extensions import TypedDict
 
 
 def _reject_nan(value: float | None) -> float | None:
@@ -91,6 +92,22 @@ RERANKER_CONFIDENCE_SOURCES = frozenset({"cross_encoder", "colbert"})
 CONFIDENCE_FOLLOWS_MEASUREMENT = frozenset({"cross_encoder", "colbert", "none"})
 
 
+class CatalogCausalProvenance(TypedDict):
+    """A causal field supplied by the built-in YAML catalog tables."""
+
+    source: Literal["catalog"]
+    risk_id: str
+
+
+class GeneratedCausalProvenance(TypedDict):
+    """A causal field supplied by LLM causal synthesis."""
+
+    source: Literal["generated"]
+
+
+CausalProvenanceValue = CatalogCausalProvenance | GeneratedCausalProvenance
+
+
 class RiskMatch(BaseModel):
     risk_id: str
     risk_name: str
@@ -109,6 +126,19 @@ class RiskMatch(BaseModel):
     consequence: str | None = None
     impact: str | None = None
     scores_inherited_from: str | None = None
+    causal_status: (
+        Literal[
+            "generated",
+            "no_evidence",
+            "empty_answer",
+            "validation_exhausted",
+            "disabled_synthesis_off",
+            "disabled_no_client",
+            "disabled_no_grounding",
+        ]
+        | None
+    ) = None
+    causal_provenance: dict[str, CausalProvenanceValue] = {}
 
     _reject_nan_confidence = field_validator("confidence")(_reject_nan)
 
@@ -248,6 +278,17 @@ class _CausalChain(BaseModel):
 
 class _CausalChains(BaseModel):
     items: list[_CausalChain]
+
+
+CausalSynthesisStatus = Literal["generated", "no_evidence", "empty_answer", "validation_exhausted"]
+
+
+@dataclass
+class CausalSynthesisResult:
+    """Result of one causal-synthesis attempt with its outcome status."""
+
+    status: CausalSynthesisStatus
+    chain: _CausalChain | None = None
 
 
 @dataclass
