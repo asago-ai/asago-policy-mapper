@@ -205,7 +205,7 @@ class SimpleAnswer(SlimModel):
 def test_structured_output(llm_client, llm_config):
     """Structured client + model produce valid structured output."""
     client, _ = llm_client
-    result = client.chat.completions.create(
+    result = client.complete(
         model=llm_config.model,
         response_model=SimpleAnswer,
         messages=[{"role": "user", "content": "What color is the sky on a clear day? Answer briefly."}],
@@ -225,7 +225,7 @@ class ConstrainedAnswer(SlimModel):
 def test_retry_on_validation(llm_client, llm_config):
     """The client retries until the model produces a valid Literal value."""
     client, _ = llm_client
-    result = client.chat.completions.create(
+    result = client.complete(
         model=llm_config.model,
         response_model=ConstrainedAnswer,
         messages=[

@@ -283,8 +283,7 @@ def _judge_batch(
     )
 
     t0 = time.time()
-    stage_client = client.for_stage("judge")
-    verdicts_resp = stage_client.chat.completions.create(
+    verdicts_resp = client.for_stage("judge").complete(
         model=model,
         response_model=_JudgeVerdicts,
         messages=messages,

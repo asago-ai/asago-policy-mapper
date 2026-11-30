@@ -67,7 +67,7 @@ def test_run_extraction_returns_extraction_result(mock_config, tmp_path):
     doc.write_text("AI systems must avoid bias and protect personal data. Training data integrity is critical.")
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = SimpleNamespace(items=[])
+    mock_client.complete.return_value = SimpleNamespace(items=[])
 
     result = run_extraction(
         documents=[doc],
@@ -148,8 +148,7 @@ def test_metadata_records_structured_output_mode(mock_config):
     """A real structured-output client's resolved mode lands in the metadata."""
     from asago_policy_mapper.llm import StructuredOutputMode, _StructuredClient
 
-    client = _StructuredClient.__new__(_StructuredClient)
-    client.mode = StructuredOutputMode.JSON_SCHEMA_WITH_PROMPT
+    client = _StructuredClient(MagicMock(), mode=StructuredOutputMode.JSON_SCHEMA_WITH_PROMPT)
 
     metadata = _build_result_metadata(mock_config, RetrievalConfig(query_gen=False), {}, [], set(), client)
 
@@ -171,8 +170,7 @@ def test_run_extraction_metadata_carries_client_mode(mock_config, tmp_path):
     doc = tmp_path / "test.md"
     doc.write_text("AI policy text about bias in model outputs and data governance.")
 
-    client = _StructuredClient.__new__(_StructuredClient)
-    client.mode = StructuredOutputMode.JSON_SCHEMA
+    client = _StructuredClient(MagicMock(), mode=StructuredOutputMode.JSON_SCHEMA)
 
     result = run_extraction(
         documents=[doc],
@@ -247,8 +245,7 @@ def test_run_extraction_passes_every_metadata_argument(mock_config, tmp_path, mo
     )
     monkeypatch.setattr(pipeline, "_build_risk_index", lambda risks, retrieval: _StubIndex())
 
-    client = _StructuredClient.__new__(_StructuredClient)
-    client.mode = StructuredOutputMode.JSON_SCHEMA
+    client = _StructuredClient(MagicMock(), mode=StructuredOutputMode.JSON_SCHEMA)
 
     result = run_extraction(
         documents=[doc],
@@ -426,7 +423,7 @@ def test_run_extraction_multiple_documents(mock_config, tmp_path):
         docs.append(doc)
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = SimpleNamespace(items=[])
+    mock_client.complete.return_value = SimpleNamespace(items=[])
 
     result = run_extraction(
         documents=docs,
@@ -448,7 +445,7 @@ def test_run_extraction_metadata(mock_config, tmp_path):
     mock_config.service_tier = "flex"
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = SimpleNamespace(items=[])
+    mock_client.complete.return_value = SimpleNamespace(items=[])
 
     result = run_extraction(
         documents=[doc],
@@ -471,7 +468,7 @@ def test_run_extraction_populates_chunks(mock_config, tmp_path):
     doc.write_text("AI systems must avoid bias and protect personal data. Training data integrity is critical.")
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = SimpleNamespace(items=[])
+    mock_client.complete.return_value = SimpleNamespace(items=[])
 
     result = run_extraction(
         documents=[doc],
@@ -502,7 +499,7 @@ def test_run_extraction_populates_llm_calls(mock_config, tmp_path):
     )
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = SimpleNamespace(items=[])
+    mock_client.complete.return_value = SimpleNamespace(items=[])
 
     result = run_extraction(
         documents=[doc],
@@ -540,7 +537,7 @@ def test_run_extraction_no_judge_no_grounding(mock_config, tmp_path):
     assert isinstance(result, ExtractionResult)
     assert result.metadata["no_judge"] is True
     assert result.metadata["no_grounding"] is True
-    mock_client.chat.completions.create.assert_not_called()
+    mock_client.complete.assert_not_called()
     assert len(result.llm_calls) == 0
     for risk in result.risks:
         assert risk.evidence == []
@@ -559,7 +556,7 @@ def test_run_extraction_no_grounding_with_judge(mock_config, tmp_path):
     )
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = SimpleNamespace(items=[])
+    mock_client.complete.return_value = SimpleNamespace(items=[])
 
     result = run_extraction(
         documents=[doc],
@@ -607,7 +604,7 @@ def test_run_extraction_no_judge_no_grounding_no_cross_encoder(mock_config, tmp_
     )
 
     assert isinstance(result, ExtractionResult)
-    mock_client.chat.completions.create.assert_not_called()
+    mock_client.complete.assert_not_called()
     for risk in result.risks:
         assert risk.accepted_by in ("rrf", "auto_promoted")
 
@@ -623,7 +620,7 @@ def test_run_extraction_no_cross_encoder(mock_config, tmp_path):
     )
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = SimpleNamespace(items=[])
+    mock_client.complete.return_value = SimpleNamespace(items=[])
 
     result = run_extraction(
         documents=[doc],
@@ -710,7 +707,7 @@ def test_run_extraction_no_judge_with_grounding_accepted_by(mock_config, tmp_pat
     )
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = SimpleNamespace(items=[])
+    mock_client.complete.return_value = SimpleNamespace(items=[])
 
     result = run_extraction(
         documents=[doc],
@@ -813,7 +810,7 @@ def test_run_extraction_expand_siblings(mock_config, tmp_path):
     )
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.side_effect = lambda **kwargs: (
+    mock_client.complete.side_effect = lambda **kwargs: (
         _RiskEvidenceList(
             items=[
                 _RiskEvidence(
@@ -888,7 +885,7 @@ def test_run_extraction_judge_with_cross_encoder(mock_config, tmp_path):
     )
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = SimpleNamespace(items=[])
+    mock_client.complete.return_value = SimpleNamespace(items=[])
 
     result = run_extraction(
         documents=[doc],
@@ -932,7 +929,7 @@ def test_run_causal_synthesis_populates_fields():
     ]
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = _CausalChains(
+    mock_client.complete.return_value = _CausalChains(
         items=[
             _CausalChain(
                 threat="Credit scoring discriminates",
@@ -979,7 +976,7 @@ def test_run_causal_synthesis_skips_empty_results():
     chunks = [SimpleNamespace(text="Unrelated text about data retention.")]
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = _CausalChains(
+    mock_client.complete.return_value = _CausalChains(
         items=[_CausalChain(threat="", threat_source="", vulnerability="", consequence="", impact="")]
     )
 
@@ -1023,7 +1020,7 @@ def _causal_client(failing_risk_id, error):
         )
 
     client = stage_mock_client()
-    client.chat.completions.create.side_effect = _create
+    client.complete.side_effect = _create
     return client
 
 
@@ -1080,7 +1077,7 @@ def test_run_extraction_query_gen_no_judge_no_grounding(mock_config, tmp_path):
     from asago_policy_mapper.extract.querygen import GeneratedQueries
 
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = GeneratedQueries(
+    mock_client.complete.return_value = GeneratedQueries(
         queries=["AI bias and fairness risks", "Training data integrity risks"]
     )
 
@@ -1209,7 +1206,7 @@ def test_run_judge_cross_encoder_judges_via_thread_pool(mock_config, monkeypatch
 
 def test_run_judge_cross_encoder_without_borderline_makes_no_calls(mock_config, monkeypatch):
     """With no borderline candidates the thread pool never submits work."""
-    from asago_policy_mapper.extract import pipeline
+    from asago_policy_mapper.extract import calllog
 
     submitted = []
 
@@ -1227,7 +1224,7 @@ def test_run_judge_cross_encoder_without_borderline_makes_no_calls(mock_config, 
             submitted.append((fn.__name__, args))
             raise AssertionError("judge submitted work with no borderline candidates")
 
-    monkeypatch.setattr(pipeline, "ThreadPoolExecutor", _NoPool)
+    monkeypatch.setattr(calllog, "ThreadPoolExecutor", _NoPool)
     cr = ChunkResult(
         chunk_index=0,
         source="doc.md",

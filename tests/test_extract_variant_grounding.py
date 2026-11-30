@@ -136,7 +136,7 @@ class TestGroundVariants:
     def test_selective_grounding(self):
         """LLM grounds 2 of 6 variants; only those 2 are returned."""
         mock_client = stage_mock_client()
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id=VARIANTS[0]["risk_id"],
@@ -213,7 +213,7 @@ class TestGroundVariants:
     def test_none_grounded(self):
         """LLM grounds 0 variants; empty result."""
         mock_client = stage_mock_client()
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id=v["risk_id"],
@@ -256,12 +256,12 @@ class TestGroundVariants:
         )
 
         assert result == {}
-        mock_client.chat.completions.create.assert_not_called()
+        mock_client.complete.assert_not_called()
 
     def test_ignores_unknown_variant_ids(self):
         """Verdicts for IDs not in the variant list are ignored."""
         mock_client = stage_mock_client()
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id="some-unknown-id",
@@ -289,7 +289,7 @@ class TestGroundVariants:
     def test_skips_empty_quotes(self):
         """Grounded verdict with only empty quotes → not included."""
         mock_client = stage_mock_client()
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id=VARIANTS[0]["risk_id"],
@@ -316,7 +316,7 @@ class TestGroundVariants:
 
     def test_captures_call_record(self, mock_client):
         """Call collector records a variant_grounding stage entry."""
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id=VARIANTS[0]["risk_id"],
@@ -387,7 +387,7 @@ class TestGroundVariantsOne:
     def test_returns_grounded_variants(self):
         """_ground_variants_one calls ground_variants and returns results."""
         mock_client = stage_mock_client()
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id=VARIANTS[0]["risk_id"],
@@ -429,7 +429,7 @@ class TestGroundVariantsOne:
         )
 
         assert grounded == {}
-        mock_client.chat.completions.create.assert_not_called()
+        mock_client.complete.assert_not_called()
 
     def test_no_evidence_returns_empty(self):
         """Parent with no evidence spans → empty dict."""
@@ -448,7 +448,7 @@ class TestGroundVariantsOne:
         )
 
         assert grounded == {}
-        mock_client.chat.completions.create.assert_not_called()
+        mock_client.complete.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -463,7 +463,7 @@ class TestRunVariantGrounding:
     def test_partitions_parent_and_non_parent(self):
         """Parent matches get variant grounding; non-parent pass through."""
         mock_client = stage_mock_client()
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id=VARIANTS[0]["risk_id"],
@@ -495,7 +495,7 @@ class TestRunVariantGrounding:
     def test_variant_inherits_parent_scores(self):
         """Variant matches inherit the parent's retrieval scores."""
         mock_client = stage_mock_client()
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id=VARIANTS[1]["risk_id"],
@@ -549,7 +549,7 @@ class TestRunVariantGrounding:
     def test_zero_variants_grounded_drops_parent(self):
         """If LLM grounds zero variants, parent is dropped entirely."""
         mock_client = stage_mock_client()
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id=v["risk_id"],
@@ -578,7 +578,7 @@ class TestRunVariantGrounding:
     def test_uses_chunk_contexts_when_provided(self):
         """When chunk_contexts is provided, uses padded text instead of raw chunk."""
         mock_client = stage_mock_client()
-        mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+        mock_client.complete.return_value = _RiskEvidenceList(
             items=[
                 _RiskEvidence(
                     risk_id=VARIANTS[0]["risk_id"],
@@ -603,7 +603,7 @@ class TestRunVariantGrounding:
             chunk_contexts=padded,
         )
 
-        call_args = mock_client.chat.completions.create.call_args
+        call_args = mock_client.complete.call_args
         messages = call_args.kwargs.get("messages", call_args[1].get("messages", []))
         user_msg = messages[-1]["content"] if messages else ""
         assert "padded context" in user_msg

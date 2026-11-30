@@ -1,6 +1,5 @@
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
 
 # Add tests directory and project root to path for experiments imports
 sys.path.insert(0, str(Path(__file__).parent))
@@ -40,12 +39,7 @@ def mock_client():
 
 
 def stage_mock_client():
-    """Return a MagicMock client whose for_stage returns the client itself.
+    """Return a MagicMock client whose for_stage routes to ``.complete``."""
+    from fakes import make_mock_client
 
-    Production workers call the model through ``client.for_stage(stage)``;
-    a mock built this way keeps those calls landing on the same
-    ``chat.completions.create`` the test configures.
-    """
-    client = MagicMock()
-    client.for_stage = lambda stage: client
-    return client
+    return make_mock_client()

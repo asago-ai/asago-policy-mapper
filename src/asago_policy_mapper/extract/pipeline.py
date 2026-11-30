@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +16,7 @@ from asago_policy_mapper.extract.attribute import (
     ground_variants,
     synthesize_causal_chain,
 )
-from asago_policy_mapper.extract.calllog import merge_call_records
+from asago_policy_mapper.extract.calllog import parallel_map_with_calls
 from asago_policy_mapper.extract.index import RiskIndex
 from asago_policy_mapper.extract.merge import merge_matches
 from asago_policy_mapper.extract.models import (
@@ -248,67 +247,60 @@ def _run_grounding(
         grounding_batch_size,
     )
 
-    if ground_tasks:
-        # One records list per task: the worker numbers within it alone, and
-        # the fan-in merge below renumbers across tasks in task order. The
-        # submit and merge loops walk the same list-position pairing, so the
-        # order cannot drift between them.
-        task_records: list[list[LLMCallRecord]] = [[] for _ in ground_tasks]
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {
-                pool.submit(
-                    _ground_one,
-                    cr,
-                    chunks,
-                    client,
-                    config.model,
-                    task_records[pos],
-                    grounding_passes,
-                    grounding_batch_size,
-                    chunk_contexts[cr.chunk_index] if chunk_contexts else "",
-                ): cr
-                for pos, cr in enumerate(ground_tasks)
-            }
-            for future in as_completed(futures):
-                cr, grounded = future.result()
-                total_grounded += len(grounded)
-                grounded_ids = set(grounded.keys())
-                for candidate in cr.accepted:
-                    accepted_by = determine_accepted_by(
+    def _ground_task(cr, records):
+        return _ground_one(
+            cr,
+            chunks,
+            client,
+            config.model,
+            records,
+            grounding_passes,
+            grounding_batch_size,
+            chunk_contexts[cr.chunk_index] if chunk_contexts else "",
+        )
+
+    for cr, grounded in parallel_map_with_calls(
+        ground_tasks,
+        _ground_task,
+        max_workers=max_workers,
+        call_collector=call_collector,
+        counts=_counts_grounding,
+    ):
+        total_grounded += len(grounded)
+        grounded_ids = set(grounded.keys())
+        for candidate in cr.accepted:
+            accepted_by = determine_accepted_by(
+                candidate,
+                borderline_judged=cr.borderline_judged,
+                use_cross_encoder=retrieval.use_cross_encoder,
+                no_judge=retrieval.no_judge,
+            )
+            rid = candidate.risk_id
+            if rid in grounded_ids:
+                evidence, confidence = grounded[rid]
+                all_matches.append(
+                    build_risk_match(
                         candidate,
-                        borderline_judged=cr.borderline_judged,
+                        taxonomy=index.get_taxonomy(rid),
+                        accepted_by=accepted_by,
+                        grounding_confidence=confidence,
+                        evidence=evidence,
                         use_cross_encoder=retrieval.use_cross_encoder,
-                        no_judge=retrieval.no_judge,
                     )
-                    rid = candidate.risk_id
-                    if rid in grounded_ids:
-                        evidence, confidence = grounded[rid]
-                        all_matches.append(
-                            build_risk_match(
-                                candidate,
-                                taxonomy=index.get_taxonomy(rid),
-                                accepted_by=accepted_by,
-                                grounding_confidence=confidence,
-                                evidence=evidence,
-                                use_cross_encoder=retrieval.use_cross_encoder,
-                            )
-                        )
-                    else:
-                        all_filtered.append(
-                            FilteredCandidate(
-                                risk_id=rid,
-                                risk_name=candidate.risk_name,
-                                taxonomy=index.get_taxonomy(rid),
-                                cross_encoder_score=candidate.cross_encoder_score,
-                                rrf_score=candidate.rrf_score,
-                                bm25_rank=candidate.bm25_rank,
-                                accepted_by=accepted_by,
-                                chunk_index=cr.chunk_index,
-                            )
-                        )
-        if call_collector is not None:
-            for records in task_records:
-                merge_call_records(call_collector, records, counts=_counts_grounding)
+                )
+            else:
+                all_filtered.append(
+                    FilteredCandidate(
+                        risk_id=rid,
+                        risk_name=candidate.risk_name,
+                        taxonomy=index.get_taxonomy(rid),
+                        cross_encoder_score=candidate.cross_encoder_score,
+                        rrf_score=candidate.rrf_score,
+                        bm25_rank=candidate.bm25_rank,
+                        accepted_by=accepted_by,
+                        chunk_index=cr.chunk_index,
+                    )
+                )
 
     grounding_filtered = total_candidates - total_grounded
     return all_matches, all_filtered, grounding_filtered
@@ -383,53 +375,42 @@ def _run_variant_grounding(
     )
 
     variant_matches: list[RiskMatch] = []
-    # One records list per parent match; the submit and merge loops walk the
-    # same list-position pairing, so the merge order is the parent order.
-    task_records: list[list[LLMCallRecord]] = [[] for _ in parent_matches]
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {
-            pool.submit(
-                _ground_variants_one,
-                pm,
-                chunks,
-                variant_map,
-                client,
-                config.model,
-                task_records[pos],
-                chunk_contexts,
-            ): pm
-            for pos, pm in enumerate(parent_matches)
-        }
-        for future in as_completed(futures):
-            parent_match, grounded = future.result()
-            for vid, (evidence, confidence) in grounded.items():
-                vinfo = next(
-                    (v for v in variant_map[parent_match.risk_id] if v["risk_id"] == vid),
-                    None,
+
+    def _variant_task(pm, records):
+        return _ground_variants_one(pm, chunks, variant_map, client, config.model, records, chunk_contexts)
+
+    for parent_match, grounded in parallel_map_with_calls(
+        parent_matches,
+        _variant_task,
+        max_workers=max_workers,
+        call_collector=call_collector,
+        counts=_counts_variant,
+    ):
+        for vid, (evidence, confidence) in grounded.items():
+            vinfo = next(
+                (v for v in variant_map[parent_match.risk_id] if v["risk_id"] == vid),
+                None,
+            )
+            if not vinfo:
+                continue
+            stub = ScoredCandidate(
+                risk_id=vid,
+                risk_name=vinfo["name"],
+                risk_description=vinfo["description"],
+                bm25_rank=parent_match.scores.bm25_rank,
+                embedding_distance=parent_match.scores.embedding_distance,
+                cross_encoder_score=parent_match.scores.cross_encoder_score,
+                rrf_score=parent_match.scores.rrf_score,
+            )
+            variant_matches.append(
+                build_risk_match(
+                    stub,
+                    taxonomy=vinfo.get("taxonomy", ""),
+                    accepted_by=parent_match.accepted_by,
+                    grounding_confidence=confidence,
+                    evidence=evidence,
                 )
-                if not vinfo:
-                    continue
-                stub = ScoredCandidate(
-                    risk_id=vid,
-                    risk_name=vinfo["name"],
-                    risk_description=vinfo["description"],
-                    bm25_rank=parent_match.scores.bm25_rank,
-                    embedding_distance=parent_match.scores.embedding_distance,
-                    cross_encoder_score=parent_match.scores.cross_encoder_score,
-                    rrf_score=parent_match.scores.rrf_score,
-                )
-                variant_matches.append(
-                    build_risk_match(
-                        stub,
-                        taxonomy=vinfo.get("taxonomy", ""),
-                        accepted_by=parent_match.accepted_by,
-                        grounding_confidence=confidence,
-                        evidence=evidence,
-                    )
-                )
-    if call_collector is not None:
-        for records in task_records:
-            merge_call_records(call_collector, records, counts=_counts_variant)
+            )
 
     return non_parent_matches + variant_matches
 
@@ -456,32 +437,29 @@ def _run_judge(
                 cr.borderline_judged = list(cr.borderline)
                 cr.accepted.extend(cr.borderline)
     elif retrieval.use_cross_encoder:
-        if judge_tasks:
-            # One records list per chunk; the submit and merge loops walk the
-            # same list-position pairing, so the merge order is the chunk order.
-            task_records: list[list[LLMCallRecord]] = [[] for _ in judge_tasks]
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = {
-                    pool.submit(
-                        _judge_one,
-                        i,
-                        cr,
-                        client,
-                        config.model,
-                        task_records[pos],
-                        retrieval.judge_prompt,
-                        retrieval.grounding_batch_size,
-                        chunk_contexts[i] if chunk_contexts else "",
-                    ): i
-                    for pos, (i, cr) in enumerate(judge_tasks)
-                }
-                for future in as_completed(futures):
-                    idx, judged = future.result()
-                    chunk_results[idx].borderline_judged = judged
-                    chunk_results[idx].accepted.extend(judged)
-            if call_collector is not None:
-                for records in task_records:
-                    merge_call_records(call_collector, records, counts=_counts_judge)
+
+        def _judge_task(task, records):
+            i, cr = task
+            return _judge_one(
+                i,
+                cr,
+                client,
+                config.model,
+                records,
+                retrieval.judge_prompt,
+                retrieval.grounding_batch_size,
+                chunk_contexts[i] if chunk_contexts else "",
+            )
+
+        for idx, judged in parallel_map_with_calls(
+            judge_tasks,
+            _judge_task,
+            max_workers=max_workers,
+            call_collector=call_collector,
+            counts=_counts_judge,
+        ):
+            chunk_results[idx].borderline_judged = judged
+            chunk_results[idx].accepted.extend(judged)
 
 
 def _build_chunk_risk_map(chunk_results, all_matches, no_grounding):
@@ -575,10 +553,9 @@ def _ground_expansion_groups(
     Returns the expansion matches and the grounded-risk count.
     """
 
-    def _submit(pool, group, records):
+    def _group_task(group, records):
         if expansion_passes > 1:
-            return pool.submit(
-                _ground_expansion_group_multi,
+            return _ground_expansion_group_multi(
                 group,
                 chunks,
                 documents,
@@ -587,22 +564,19 @@ def _ground_expansion_groups(
                 records,
                 expansion_passes,
             )
-        return pool.submit(_ground_expansion_group, group, chunks, documents, client, config, records)
+        return _ground_expansion_group(group, chunks, documents, client, config, records)
 
     expansion_matches: list[RiskMatch] = []
     expanded_grounded = 0
-    # One records list per group; the submit and merge loops walk the same
-    # list-position pairing, so the merge order is the group order.
-    group_records: list[list[LLMCallRecord]] = [[] for _ in groups]
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {_submit(pool, g, group_records[pos]): g for pos, g in enumerate(groups)}
-        for future in as_completed(futures):
-            grounded = future.result()
-            expanded_grounded += len(grounded)
-            expansion_matches.extend(_build_expansion_matches(grounded, index, risk_lookup))
-    if call_collector is not None:
-        for records in group_records:
-            merge_call_records(call_collector, records, counts=_counts_expansion)
+    for grounded in parallel_map_with_calls(
+        groups,
+        _group_task,
+        max_workers=max_workers,
+        call_collector=call_collector,
+        counts=_counts_expansion,
+    ):
+        expanded_grounded += len(grounded)
+        expansion_matches.extend(_build_expansion_matches(grounded, index, risk_lookup))
     return expansion_matches, expanded_grounded
 
 
@@ -696,10 +670,6 @@ def _run_expansion(
 def _run_causal_synthesis(merged, chunks, client, config, max_workers, call_collector):
     chunk_texts = {i: chunks[i].text for i in range(len(chunks))}
 
-    # One records list per risk; the submit and merge loops walk the same
-    # list-position pairing, so the merge order is the merged order.
-    task_records: list[list[LLMCallRecord]] = [[] for _ in merged]
-
     def _synthesize_one(risk_match, records):
         return risk_match.risk_id, synthesize_causal_chain(
             risk_match=risk_match,
@@ -709,17 +679,16 @@ def _run_causal_synthesis(merged, chunks, client, config, max_workers, call_coll
             records=records,
         )
 
-    results: dict[str, _CausalChain | None] = {}
     logger.info("Causal synthesis: %d risks", len(merged))
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_synthesize_one, m, task_records[pos]): m for pos, m in enumerate(merged)}
-        for future in as_completed(futures):
-            risk_id, chain = future.result()
-            results[risk_id] = chain
-
-    if call_collector is not None:
-        for records in task_records:
-            merge_call_records(call_collector, records, counts=_counts_causal)
+    results: dict[str, _CausalChain | None] = dict(
+        parallel_map_with_calls(
+            merged,
+            _synthesize_one,
+            max_workers=max_workers,
+            call_collector=call_collector,
+            counts=_counts_causal,
+        )
+    )
     for m in merged:
         chain = results.get(m.risk_id)
         if chain:

@@ -87,7 +87,7 @@ def generate_queries(
         # fallback.
         stage_client = client.for_stage("query_gen")
         try:
-            response = stage_client.chat.completions.create(
+            response = stage_client.complete(
                 model=model,
                 response_model=GeneratedQueries,
                 messages=messages,

@@ -169,7 +169,7 @@ def test_classify_candidates_bm25_rescue_rank_based():
 
 def test_judge_borderline_accepts_relevant():
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = MagicMock(
+    mock_client.complete.return_value = MagicMock(
         items=[MagicMock(risk_id="R-001", relevant=True, justification="Text discusses bias.")]
     )
     candidates = [
@@ -192,7 +192,7 @@ def test_judge_borderline_accepts_relevant():
 
 def test_judge_borderline_rejects_irrelevant():
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = MagicMock(
+    mock_client.complete.return_value = MagicMock(
         items=[MagicMock(risk_id="R-005", relevant=False, justification="No mention of jobs.")]
     )
     candidates = [
@@ -216,12 +216,12 @@ def test_judge_borderline_empty_candidates():
     mock_client = stage_mock_client()
     accepted = judge_borderline([], chunk_text="Text.", client=mock_client, model="m")
     assert accepted == []
-    mock_client.chat.completions.create.assert_not_called()
+    mock_client.complete.assert_not_called()
 
 
 def test_judge_borderline_captures_call():
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = _JudgeVerdicts(
+    mock_client.complete.return_value = _JudgeVerdicts(
         items=[_JudgeVerdict(risk_id="R-001", relevant=True, justification="Relevant")]
     )
     candidates = [
@@ -263,7 +263,7 @@ def test_judge_borderline_captures_call():
 def test_judge_borderline_no_collector():
     """Existing behavior: no collector arg, no error."""
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = _JudgeVerdicts(items=[])
+    mock_client.complete.return_value = _JudgeVerdicts(items=[])
     candidates = [
         ScoredCandidate(
             risk_id="R-001",

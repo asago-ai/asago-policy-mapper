@@ -27,7 +27,6 @@ from asago_policy_mapper.llm import (
     _StructuredClient,
     _track_completion,
     _truncate_messages,
-    _wrap_with_tracking,
     budget_max_tokens,
     create_client,
 )
@@ -1133,27 +1132,27 @@ class TestApplyBudget:
         assert config.service_tier is None
 
     def test_service_tier_is_added_to_chat_completion_request(self):
-        client = MagicMock()
+        raw = MagicMock()
         completion = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2))
-        client.create_with_completion.return_value = ("parsed", completion)
+        raw.chat.completions.create.return_value = completion
         config = LLMConfig(base_url="http://test", model="test-model", service_tier="flex")
 
-        _wrap_with_tracking(client, TokenTracker(), config)
-        result = client.chat.completions.create(messages=[{"role": "user", "content": "hello"}])
+        client = _StructuredClient(raw, tracker=TokenTracker(), config=config)
+        result = client.complete(messages=[{"role": "user", "content": "hello"}])
 
-        assert result == "parsed"
-        assert client.create_with_completion.call_args.kwargs["service_tier"] == "flex"
+        assert result is completion
+        assert raw.chat.completions.create.call_args.kwargs["service_tier"] == "flex"
 
     def test_service_tier_is_omitted_when_not_configured(self):
-        client = MagicMock()
+        raw = MagicMock()
         completion = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2))
-        client.create_with_completion.return_value = ("parsed", completion)
+        raw.chat.completions.create.return_value = completion
         config = LLMConfig(base_url="http://test", model="test-model")
 
-        _wrap_with_tracking(client, TokenTracker(), config)
-        client.chat.completions.create(messages=[{"role": "user", "content": "hello"}])
+        client = _StructuredClient(raw, tracker=TokenTracker(), config=config)
+        client.complete(messages=[{"role": "user", "content": "hello"}])
 
-        assert "service_tier" not in client.create_with_completion.call_args.kwargs
+        assert "service_tier" not in raw.chat.completions.create.call_args.kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -1208,7 +1207,7 @@ class TestStructuredClientRetries:
 
         with caplog.at_level(logging.WARNING, logger="asago_policy_mapper.llm"):
             with pytest.raises(ValidationRetryExhausted) as excinfo:
-                client.chat.completions.create(
+                client.complete(
                     model="test-model",
                     response_model=_StructuredAnswer,
                     messages=input_messages,
@@ -1248,7 +1247,7 @@ class TestStructuredClientRetries:
         client = _stubbed_client(handler, max_retries=2)
 
         with caplog.at_level(logging.WARNING, logger="asago_policy_mapper.llm"):
-            result = client.chat.completions.create(
+            result = client.complete(
                 model="test-model",
                 response_model=_StructuredAnswer,
                 messages=[{"role": "user", "content": "hello"}],
@@ -1278,7 +1277,7 @@ class TestStructuredClientRetries:
         client = _StructuredClient(api, mode=StructuredOutputMode.JSON_SCHEMA)
 
         with pytest.raises(ValidationRetryExhausted) as excinfo:
-            client.chat.completions.create(
+            client.complete(
                 model="test-model",
                 response_model=_StructuredAnswer,
                 messages=[{"role": "user", "content": "hello"}],
@@ -1326,7 +1325,7 @@ class TestLengthTruncationRouting:
 
         with caplog.at_level(logging.WARNING, logger="asago_policy_mapper.llm"):
             with pytest.raises(IncompleteOutputException):
-                client.chat.completions.create(
+                client.complete(
                     model="test-model",
                     response_model=_StructuredAnswer,
                     messages=long_message,
@@ -1358,7 +1357,7 @@ class TestLengthTruncationRouting:
         client = _stubbed_client(handler, max_retries=3)
 
         with pytest.raises(IncompleteOutputException):
-            client.chat.completions.create(
+            client.complete(
                 model="test-model",
                 response_model=_StructuredAnswer,
                 messages=[{"role": "user", "content": "short"}],
@@ -1382,7 +1381,7 @@ class TestLengthTruncationRouting:
         client = _stubbed_client(handler, max_retries=3)
 
         with pytest.raises(IncompleteOutputException):
-            client.chat.completions.create(
+            client.complete(
                 model="test-model",
                 response_model=_StructuredAnswer,
                 messages=[{"role": "user", "content": "x" * 5000}],
@@ -1417,7 +1416,7 @@ class TestStructuredClientResponseFormat:
             lambda **kw: openai.OpenAI(http_client=http_client, max_retries=0, **kw),
         ):
             client = create_client(config, mode=mode)
-            client.chat.completions.create(
+            client.complete(
                 model="test-model",
                 response_model=_StructuredAnswer,
                 messages=[{"role": "system", "content": "SYSTEM"}, {"role": "user", "content": "hello"}],

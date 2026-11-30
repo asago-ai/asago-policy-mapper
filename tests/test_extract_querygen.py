@@ -134,7 +134,7 @@ def _make_mock_client(queries_per_call):
     def fake_create(**kwargs):
         return GeneratedQueries(queries=queries_per_call.pop(0))
 
-    client.chat.completions.create = MagicMock(side_effect=fake_create)
+    client.complete = MagicMock(side_effect=fake_create)
     return client
 
 
@@ -226,7 +226,7 @@ def test_generate_queries_fallback_on_failure():
         return GeneratedQueries(queries=["query for B"])
 
     client = stage_mock_client()
-    client.chat.completions.create = MagicMock(side_effect=fail_group_a)
+    client.complete = MagicMock(side_effect=fail_group_a)
 
     results, fallback_indices = generate_queries(chunks, groups, client, "test-model", return_fallbacks=True)
 
@@ -265,7 +265,7 @@ def _make_prompt_echo_client():
         markers = sorted(m for m in ("ALPHA", "BETA") if m in text)
         return GeneratedQueries(queries=["+".join(markers)])
 
-    client.chat.completions.create = MagicMock(side_effect=fake_create)
+    client.complete = MagicMock(side_effect=fake_create)
     return client
 
 

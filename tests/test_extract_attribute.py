@@ -38,7 +38,7 @@ from asago_policy_mapper.prompts import render_prompt
 
 def test_ground_and_extract_evidence_returns_grounded():
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = MagicMock(
+    mock_client.complete.return_value = MagicMock(
         items=[
             MagicMock(
                 risk_id="R-001",
@@ -104,12 +104,12 @@ def test_ground_and_extract_evidence_empty_candidates():
         chunk_index=0,
     )
     assert result == {}
-    mock_client.chat.completions.create.assert_not_called()
+    mock_client.complete.assert_not_called()
 
 
 def test_ground_and_extract_evidence_ignores_unknown_risk_ids():
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = MagicMock(
+    mock_client.complete.return_value = MagicMock(
         items=[
             MagicMock(
                 risk_id="R-UNKNOWN",
@@ -142,7 +142,7 @@ def test_ground_and_extract_evidence_ignores_unknown_risk_ids():
 
 def test_ground_and_extract_evidence_skips_empty_quotes():
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = MagicMock(
+    mock_client.complete.return_value = MagicMock(
         items=[
             MagicMock(
                 risk_id="R-001",
@@ -185,7 +185,7 @@ def test_ground_and_extract_evidence_captures_call(mock_client):
             cross_encoder_score=0.9,
         ),
     ]
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+    mock_client.complete.return_value = _RiskEvidenceList(
         items=[
             _RiskEvidence(
                 risk_id="R-001",
@@ -226,7 +226,7 @@ def test_ground_and_extract_evidence_no_collector(mock_client):
             cross_encoder_score=0.9,
         ),
     ]
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+    mock_client.complete.return_value = _RiskEvidenceList(
         items=[_RiskEvidence(risk_id="R-001", grounded=True, confidence="high", quotes=["text"])]
     )
 
@@ -277,7 +277,7 @@ def test_ground_and_extract_evidence_batches_with_sequential_call_ids(mock_clien
             ]
         ),
     ]
-    mock_client.chat.completions.create.side_effect = batch_responses
+    mock_client.complete.side_effect = batch_responses
 
     collector: list[LLMCallRecord] = []
     result = ground_and_extract_evidence(
@@ -291,7 +291,7 @@ def test_ground_and_extract_evidence_batches_with_sequential_call_ids(mock_clien
         max_batch_size=2,
     )
 
-    assert mock_client.chat.completions.create.call_count == 2
+    assert mock_client.complete.call_count == 2
     # The later batch's verdict for the repeated risk id wins.
     evidence, confidence = result["R-000"]
     assert [e.text for e in evidence] == ["overwritten"]
@@ -323,7 +323,7 @@ def test_ground_and_extract_evidence_batches_five_candidates_size_two(mock_clien
         _RiskEvidenceList(items=[_RiskEvidence(risk_id="R-002", grounded=True, confidence="high", quotes=["q2"])]),
         _RiskEvidenceList(items=[_RiskEvidence(risk_id="R-004", grounded=True, confidence="high", quotes=["q4"])]),
     ]
-    mock_client.chat.completions.create.side_effect = batch_responses
+    mock_client.complete.side_effect = batch_responses
 
     collector: list[LLMCallRecord] = []
     result = ground_and_extract_evidence(
@@ -338,7 +338,7 @@ def test_ground_and_extract_evidence_batches_five_candidates_size_two(mock_clien
     )
 
     # Exactly 3 wire calls, not 4 and not 1.
-    assert mock_client.chat.completions.create.call_count == 3
+    assert mock_client.complete.call_count == 3
     # The exact 2/2/1 split by risk id.
     assert [c.risk_ids for c in collector] == [
         ["R-000", "R-001"],
@@ -371,7 +371,7 @@ def test_ground_and_extract_evidence_batch_size_equal_to_count_is_single_call(mo
             cross_encoder_score=0.8,
         ),
     ]
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+    mock_client.complete.return_value = _RiskEvidenceList(
         items=[_RiskEvidence(risk_id="R-000", grounded=True, confidence="high", quotes=["q0"])]
     )
 
@@ -387,7 +387,7 @@ def test_ground_and_extract_evidence_batch_size_equal_to_count_is_single_call(mo
         max_batch_size=2,
     )
 
-    assert mock_client.chat.completions.create.call_count == 1
+    assert mock_client.complete.call_count == 1
     assert len(collector) == 1
     assert collector[0].risk_ids == ["R-000", "R-001"]
 
@@ -403,7 +403,7 @@ def test_ground_and_extract_evidence_default_batch_size_is_one_call(mock_client)
         )
         for i in range(4)
     ]
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+    mock_client.complete.return_value = _RiskEvidenceList(
         items=[_RiskEvidence(risk_id="R-000", grounded=True, confidence="high", quotes=["q0"])]
     )
 
@@ -418,7 +418,7 @@ def test_ground_and_extract_evidence_default_batch_size_is_one_call(mock_client)
         records=collector,
     )
 
-    assert mock_client.chat.completions.create.call_count == 1
+    assert mock_client.complete.call_count == 1
     assert collector[0].risk_ids == [f"R-{i:03d}" for i in range(4)]
 
 
@@ -452,7 +452,7 @@ def test_ground_and_extract_evidence_each_call_carries_only_its_batch(mock_clien
             cross_encoder_score=0.8,
         ),
     ]
-    mock_client.chat.completions.create.side_effect = [
+    mock_client.complete.side_effect = [
         _RiskEvidenceList(items=[]),
         _RiskEvidenceList(items=[]),
     ]
@@ -474,7 +474,7 @@ def test_ground_and_extract_evidence_each_call_carries_only_its_batch(mock_clien
     # Every batch renders the ground_evidence template exactly once.
     assert [c.args[0] for c in render_spy.call_args_list] == ["ground_evidence", "ground_evidence"]
 
-    calls = mock_client.chat.completions.create.call_args_list
+    calls = mock_client.complete.call_args_list
     assert len(calls) == 2
     # The user message (index 1) carries the rendered candidate list.
     first_prompt = calls[0].kwargs["messages"][1]["content"]
@@ -506,7 +506,7 @@ def test_ground_and_extract_evidence_batch_size_one_splits_per_candidate(mock_cl
         )
         for i in range(3)
     ]
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(items=[])
+    mock_client.complete.return_value = _RiskEvidenceList(items=[])
 
     collector: list[LLMCallRecord] = []
     ground_and_extract_evidence(
@@ -520,7 +520,7 @@ def test_ground_and_extract_evidence_batch_size_one_splits_per_candidate(mock_cl
         max_batch_size=1,
     )
 
-    assert mock_client.chat.completions.create.call_count == 3
+    assert mock_client.complete.call_count == 3
     assert [c.risk_ids for c in collector] == [["R-000"], ["R-001"], ["R-002"]]
 
 
@@ -534,7 +534,7 @@ def test_ground_and_extract_evidence_wire_call_kwargs(mock_client):
             cross_encoder_score=0.8,
         )
     ]
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(items=[])
+    mock_client.complete.return_value = _RiskEvidenceList(items=[])
 
     ground_and_extract_evidence(
         chunk_text="grounding text",
@@ -545,7 +545,7 @@ def test_ground_and_extract_evidence_wire_call_kwargs(mock_client):
         chunk_index=0,
     )
 
-    call = mock_client.chat.completions.create.call_args
+    call = mock_client.complete.call_args
     assert call.kwargs["model"] == "exact-model-name"
     assert call.kwargs["response_model"] is _RiskEvidenceList
     messages = call.kwargs["messages"]
@@ -566,7 +566,7 @@ def test_ground_and_extract_evidence_ungrounded_verdict_counts_zero(mock_client)
             cross_encoder_score=0.8,
         )
     ]
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+    mock_client.complete.return_value = _RiskEvidenceList(
         items=[_RiskEvidence(risk_id="R-000", grounded=False, confidence="low", quotes=[])]
     )
 
@@ -598,7 +598,7 @@ def test_ground_and_extract_evidence_records_sane_duration(mock_client):
             cross_encoder_score=0.8,
         )
     ]
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(items=[])
+    mock_client.complete.return_value = _RiskEvidenceList(items=[])
 
     collector: list[LLMCallRecord] = []
     with patch("asago_policy_mapper.extract.attribute.time.time", side_effect=[1000.0, 1000.25]):
@@ -627,7 +627,7 @@ def _make_chunks(texts: list[str]):
 
 def test_ground_risk_group_returns_grounded():
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+    mock_client.complete.return_value = _RiskEvidenceList(
         items=[
             _RiskEvidence(
                 risk_id="R-001",
@@ -682,7 +682,7 @@ def test_ground_risk_group_empty_risks():
     )
 
     assert result == {}
-    mock_client.chat.completions.create.assert_not_called()
+    mock_client.complete.assert_not_called()
 
 
 def test_ground_risk_group_empty_chunks():
@@ -701,7 +701,7 @@ def test_ground_risk_group_empty_chunks():
     )
 
     assert result == {}
-    mock_client.chat.completions.create.assert_not_called()
+    mock_client.complete.assert_not_called()
 
 
 def test_ground_risk_group_out_of_range_chunks():
@@ -721,12 +721,12 @@ def test_ground_risk_group_out_of_range_chunks():
     )
 
     assert result == {}
-    mock_client.chat.completions.create.assert_not_called()
+    mock_client.complete.assert_not_called()
 
 
 def test_ground_risk_group_ignores_unknown_risk_ids():
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+    mock_client.complete.return_value = _RiskEvidenceList(
         items=[
             _RiskEvidence(
                 risk_id="R-UNKNOWN",
@@ -756,7 +756,7 @@ def test_ground_risk_group_ignores_unknown_risk_ids():
 
 def test_ground_risk_group_skips_empty_quotes():
     mock_client = stage_mock_client()
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+    mock_client.complete.return_value = _RiskEvidenceList(
         items=[
             _RiskEvidence(
                 risk_id="R-001",
@@ -790,7 +790,7 @@ def test_ground_risk_group_captures_call(mock_client):
         {"risk_id": "R-001", "risk_name": "Bias", "risk_description": "Model bias risk."},
         {"risk_id": "R-002", "risk_name": "Privacy", "risk_description": "Data privacy risk."},
     ]
-    mock_client.chat.completions.create.return_value = _RiskEvidenceList(
+    mock_client.complete.return_value = _RiskEvidenceList(
         items=[
             _RiskEvidence(
                 risk_id="R-001",
@@ -886,7 +886,7 @@ def _make_risk_match(risk_id="atlas-bias", chunk_indices=None):
 
 
 def test_synthesize_causal_chain_success(mock_client):
-    mock_client.chat.completions.create.return_value = _CausalChains(
+    mock_client.complete.return_value = _CausalChains(
         items=[
             _CausalChain(
                 threat="AI credit scoring discriminates against protected groups",
@@ -914,7 +914,7 @@ def test_synthesize_causal_chain_success(mock_client):
 
 
 def test_synthesize_causal_chain_empty_strings_return_none(mock_client):
-    mock_client.chat.completions.create.return_value = _CausalChains(
+    mock_client.complete.return_value = _CausalChains(
         items=[
             _CausalChain(
                 threat="",
@@ -945,7 +945,7 @@ def test_synthesize_causal_chain_empty_strings_return_none(mock_client):
     ids=["pydantic-validation-error", "malformed-json-validation-error"],
 )
 def test_synthesize_causal_chain_validation_exhaustion_returns_none(mock_client, caplog, make_cause):
-    mock_client.chat.completions.create.side_effect = validation_exhaustion(make_cause())
+    mock_client.complete.side_effect = validation_exhaustion(make_cause())
     collector: list[LLMCallRecord] = []
 
     with caplog.at_level(logging.WARNING, logger="asago_policy_mapper.extract.attribute"):
@@ -969,7 +969,7 @@ def test_synthesize_causal_chain_raw_json_decode_error_is_not_validation_exhaust
     # A raw json.JSONDecodeError cause is not a shape the structured client
     # can produce (the span extractor swallows it; pydantic wraps malformed
     # JSON as ValidationError), so it must not be classified as one.
-    mock_client.chat.completions.create.side_effect = validation_exhaustion(json_decode_error())
+    mock_client.complete.side_effect = validation_exhaustion(json_decode_error())
 
     with pytest.raises(ValidationRetryExhausted):
         synthesize_causal_chain(
@@ -987,7 +987,7 @@ def test_synthesize_causal_chain_raw_json_decode_error_is_not_validation_exhaust
 )
 def test_synthesize_causal_chain_api_error_propagates_untouched(mock_client, make_error):
     error = make_error()
-    mock_client.chat.completions.create.side_effect = error
+    mock_client.complete.side_effect = error
     collector: list[LLMCallRecord] = []
 
     with pytest.raises(type(error)) as excinfo:
@@ -1006,7 +1006,7 @@ def test_synthesize_causal_chain_api_error_propagates_untouched(mock_client, mak
 def test_synthesize_causal_chain_api_error_not_wrapped_as_validation_exhaustion(mock_client):
     # An APIConnectionError failed_attempts entry must not count as validation exhaustion.
     error = validation_exhaustion(openai.APIConnectionError(request=httpx.Request("POST", "http://localhost")))
-    mock_client.chat.completions.create.side_effect = error
+    mock_client.complete.side_effect = error
 
     with pytest.raises(ValidationRetryExhausted):
         synthesize_causal_chain(
@@ -1018,7 +1018,7 @@ def test_synthesize_causal_chain_api_error_not_wrapped_as_validation_exhaustion(
 
 
 def test_synthesize_causal_chain_non_client_error_propagates(mock_client):
-    mock_client.chat.completions.create.side_effect = ConnectionError("endpoint down")
+    mock_client.complete.side_effect = ConnectionError("endpoint down")
 
     with pytest.raises(ConnectionError):
         synthesize_causal_chain(
@@ -1101,7 +1101,7 @@ def test_synthesize_causal_chain_real_stack_connection_error_propagates():
 
 
 def test_synthesize_causal_chain_records_call(mock_client):
-    mock_client.chat.completions.create.return_value = _CausalChains(
+    mock_client.complete.return_value = _CausalChains(
         items=[
             _CausalChain(
                 threat="Threat",
