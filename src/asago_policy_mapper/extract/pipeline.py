@@ -1014,6 +1014,7 @@ def _build_chunk_summaries(
             borderline=cr.stats.get("borderline", 0),
             discarded=cr.stats.get("discarded", 0),
             bm25_rescued=cr.stats.get("bm25_rescued", 0),
+            rerank_unscored=cr.stats.get("rerank_unscored", 0),
             accepted_risk_ids=sorted(set(risk_map.get(cr.chunk_index, []))),
         )
         for cr in chunk_results

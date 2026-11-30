@@ -225,6 +225,9 @@ class _RemoteGenerativeReranker:
             response.raise_for_status()
             data = response.json()
             top = data["choices"][0].get("logprobs", {}).get("top_logprobs", [{}])[0]
+            if "yes" not in top and "no" not in top:
+                scores.append(math.nan)
+                continue
             true_logprob = top.get("yes", -10.0)
             false_logprob = top.get("no", -10.0)
             true_score = math.exp(true_logprob)
@@ -386,17 +389,46 @@ def _rerank_pairs(is_nli: bool, text: str, candidates: list[ScoredCandidate]) ->
     return [(f"{c.risk_name}: {c.risk_description}", text) for c in candidates]
 
 
-def _scored_candidates(candidates: list[ScoredCandidate], scores: np.ndarray, top_k: int) -> list[ScoredCandidate]:
-    """Attach scores to the top-k candidates, skipping non-finite ones."""
-    scored = sorted(zip(candidates, scores), key=lambda x: x[1], reverse=True)
-    results = []
-    for c, score in scored[:top_k]:
-        s = float(score)
-        if np.isnan(s) or np.isinf(s):
-            logger.warning("Skipping candidate %s with invalid score", c.risk_id)
-            continue
-        results.append(c.model_copy(update={"cross_encoder_score": s}))
-    return results
+def _partition_scored(
+    candidates: list[ScoredCandidate], scores: np.ndarray
+) -> tuple[list[tuple[ScoredCandidate, float]], list[ScoredCandidate]]:
+    """Split candidates into finite-scored pairs and unscored candidates."""
+    finite_scored: list[tuple[ScoredCandidate, float]] = []
+    unscored: list[ScoredCandidate] = []
+    for c, score in zip(candidates, scores):
+        if np.isfinite(score):
+            finite_scored.append((c, float(score)))
+        else:
+            logger.warning("Candidate %s unscored by reranker", c.risk_id)
+            unscored.append(c)
+    return finite_scored, unscored
+
+
+def _reject_majority_unscored(unscored: list[ScoredCandidate], total: int) -> None:
+    """Refuse to rank when the reranker left most candidates unscored."""
+    if len(unscored) > total // 2:
+        raise RuntimeError(
+            f"Reranker left {len(unscored)} of {total} candidates unscored; check the reranker endpoint and model"
+        )
+
+
+def _select_scored(finite_scored: list[tuple[ScoredCandidate, float]], top_k: int) -> list[ScoredCandidate]:
+    """Take the top-k finite-scored candidates, stamping source and clearing rerank_unscored."""
+    scored = sorted(finite_scored, key=lambda x: x[1], reverse=True)
+    return [
+        c.model_copy(
+            update={"cross_encoder_score": float(score), "rerank_source": "cross_encoder", "rerank_unscored": False}
+        )
+        for c, score in scored[:top_k]
+    ]
+
+
+def _mark_unscored(unscored: list[ScoredCandidate]) -> list[ScoredCandidate]:
+    """Mark unscored candidates explicitly without using NaN in domain models."""
+    return [
+        c.model_copy(update={"cross_encoder_score": 0.0, "rerank_source": None, "rerank_unscored": True})
+        for c in unscored
+    ]
 
 
 def _measured_scores(candidates: list[ScoredCandidate], scores: np.ndarray) -> dict[str, float]:
@@ -834,9 +866,9 @@ class RiskIndex:
             raw_scores = self._cross_encoder.predict(pairs)
         raw_scores = np.array(raw_scores)
         scores = self._score_normalizer(raw_scores)
-        scored = _scored_candidates(candidates, scores, top_k)
-        stamped = [c.model_copy(update={"rerank_source": "cross_encoder"}) for c in scored]
-        return stamped, _measured_scores(candidates, scores)
+        finite_scored, unscored = _partition_scored(candidates, scores)
+        _reject_majority_unscored(unscored, len(candidates))
+        return _select_scored(finite_scored, top_k) + _mark_unscored(unscored), _measured_scores(candidates, scores)
 
     def hybrid_search(
         self,
