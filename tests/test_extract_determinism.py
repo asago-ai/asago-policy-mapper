@@ -38,7 +38,7 @@ def _match(
     *,
     confidence: float = 0.8,
     evidence: list[EvidenceSpan] | None = None,
-    accepted_by: str = "auto",
+    accepted_by: str = "threshold",
     grounding_confidence: str = "high",
     risk_name: str | None = None,
 ) -> RiskMatch:
@@ -47,8 +47,9 @@ def _match(
         risk_name=risk_name or f"Risk {risk_id}",
         taxonomy="",
         confidence=confidence,
+        confidence_source="cross_encoder",
         grounding_confidence=grounding_confidence,
-        accepted_by=accepted_by,
+        accepted_by=accepted_by,  # type: ignore[arg-type]
         evidence=evidence if evidence is not None else [_span()],
         scores=RetrievalScores(bm25_rank=1, embedding_distance=0.1, cross_encoder_score=confidence, rrf_score=0.02),
     )
@@ -60,8 +61,8 @@ def _match(
 @pytest.mark.parametrize("order", list(itertools.permutations([0, 1, 2])))
 def test_merge_is_permutation_invariant(order):
     matches = [
-        _match("R-1", confidence=0.8, evidence=[_span("q2", chunk_index=2, score=0.7)], accepted_by="judge"),
-        _match("R-1", confidence=0.8, evidence=[_span("q0", chunk_index=0, score=0.7)], accepted_by="auto"),
+        _match("R-1", confidence=0.8, evidence=[_span("q2", chunk_index=2, score=0.7)], accepted_by="llm_judge"),
+        _match("R-1", confidence=0.8, evidence=[_span("q0", chunk_index=0, score=0.7)], accepted_by="rank"),
         _match("R-1", confidence=0.8, evidence=[_span("q1", chunk_index=1, score=0.9)], accepted_by="query_gen"),
     ]
     baseline = [m.model_dump() for m in merge_matches(matches)]
@@ -73,22 +74,30 @@ def test_merge_is_permutation_invariant(order):
     ("a", "b", "expected_accepted_by"),
     [
         # Higher confidence wins.
-        (_match(confidence=0.9, accepted_by="a"), _match(confidence=0.8, accepted_by="b"), "a"),
+        (_match(confidence=0.9, accepted_by="rank"), _match(confidence=0.8, accepted_by="threshold"), "rank"),
         # Tied confidence: lowest minimum evidence chunk wins (even when not first span).
         (
-            _match(evidence=[_span("q", chunk_index=5), _span("q2", chunk_index=1)], accepted_by="a"),
-            _match(evidence=[_span("q", chunk_index=2)], accepted_by="b"),
-            "a",
+            _match(evidence=[_span("q", chunk_index=5), _span("q2", chunk_index=1)], accepted_by="rank"),
+            _match(evidence=[_span("q", chunk_index=2)], accepted_by="threshold"),
+            "rank",
         ),
         # Match with evidence beats match without evidence.
-        (_match(evidence=[_span("q", chunk_index=9)], accepted_by="a"), _match(evidence=[], accepted_by="b"), "a"),
+        (
+            _match(evidence=[_span("q", chunk_index=9)], accepted_by="rank"),
+            _match(evidence=[], accepted_by="threshold"),
+            "rank",
+        ),
         # Tied chunk: lexicographically larger evidence text tuple wins.
-        (_match(evidence=[_span("z")], accepted_by="a"), _match(evidence=[_span("a")], accepted_by="b"), "a"),
+        (
+            _match(evidence=[_span("z")], accepted_by="rank"),
+            _match(evidence=[_span("a")], accepted_by="threshold"),
+            "rank",
+        ),
         # Full key tie breaks deterministically via serialization tie-break.
         (
-            _match(evidence=[_span("same")], accepted_by="judge"),
-            _match(evidence=[_span("same")], accepted_by="auto"),
-            "judge",
+            _match(evidence=[_span("same")], accepted_by="threshold"),
+            _match(evidence=[_span("same")], accepted_by="rank"),
+            "threshold",
         ),
     ],
 )
