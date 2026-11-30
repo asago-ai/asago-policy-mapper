@@ -224,16 +224,7 @@ def test_run_extraction_passes_every_metadata_argument(mock_config, tmp_path, mo
     """
     from asago_policy_mapper.extract import pipeline
     from asago_policy_mapper.llm import StructuredOutputMode, _StructuredClient
-
-    class _StubIndex:
-        variant_map = {}
-        risks = []
-
-        def hybrid_search(self, query, top_k=50, bm25_rescue_rank=0, rrf_min_score=0.0):
-            return []
-
-        def get_taxonomy(self, rid):
-            return "test-taxonomy"
+    from tests.fakes import StubIndex
 
     doc = tmp_path / "test.md"
     doc.write_text(
@@ -244,7 +235,7 @@ def test_run_extraction_passes_every_metadata_argument(mock_config, tmp_path, mo
         "Personal data must be protected during every processing stage. "
         "Third-party model suppliers undergo security review before deployment."
     )
-    monkeypatch.setattr(pipeline, "_build_risk_index", lambda risks, retrieval: _StubIndex())
+    monkeypatch.setattr(pipeline, "_build_risk_index", lambda risks, retrieval: StubIndex())
 
     client = _StructuredClient(MagicMock(), mode=StructuredOutputMode.JSON_SCHEMA)
 
@@ -291,6 +282,12 @@ def _chunk_result_judged_borderline(count=1, retrieved=None, auto_accepted=0):
     )
 
 
+def _stats_plan(no_judge: bool):
+    from asago_policy_mapper.extract.plan import resolve_plan
+
+    return resolve_plan(RetrievalConfig(query_gen=False, no_judge=no_judge), prefilter=False, explicit=frozenset())
+
+
 def test_retrieval_stats_no_judge_counts_auto_promoted():
     """Under --no-judge, llm_judged stays 0 and auto_promoted holds the count."""
     stats = _build_retrieval_stats(
@@ -298,11 +295,10 @@ def test_retrieval_stats_no_judge_counts_auto_promoted():
         [object(), object()],
         {"judge_ms": 1.0},
         7,
-        no_judge=True,
+        _stats_plan(no_judge=True),
     )
     assert stats.llm_judged == 0
     assert stats.auto_promoted == 3
-    # The aggregates the run report relies on stay intact.
     assert stats.total_chunks == 2
     assert stats.total_candidates_retrieved == 6
     assert stats.auto_accepted == 1
@@ -311,12 +307,12 @@ def test_retrieval_stats_no_judge_counts_auto_promoted():
 
 
 def test_retrieval_stats_defaults_to_normal_mode():
-    """Omitting no_judge keeps the legacy llm_judged count (mutant guard for the default)."""
     stats = _build_retrieval_stats(
         [_chunk_result_judged_borderline(2)],
         [],
         {},
         0,
+        _stats_plan(no_judge=False),
     )
     assert stats.llm_judged == 2
     assert stats.auto_promoted == 0
@@ -327,7 +323,7 @@ def test_retrieval_stats_missing_stat_keys_count_as_zero():
     cr = _chunk_result_judged_borderline(2)
     cr.stats = {}
 
-    stats = _build_retrieval_stats([cr], [object()], {}, 0, no_judge=False)
+    stats = _build_retrieval_stats([cr], [object()], {}, 0, _stats_plan(no_judge=False))
 
     assert stats.total_candidates_retrieved == 0
     assert stats.auto_accepted == 0
@@ -340,7 +336,7 @@ def test_retrieval_stats_normal_mode_keeps_llm_judged():
         [],
         {},
         0,
-        no_judge=False,
+        _stats_plan(no_judge=False),
     )
     assert stats.llm_judged == 3
     assert stats.auto_promoted == 0
@@ -1154,12 +1150,18 @@ def _judge_retrieval(**overrides):
     return RetrievalConfig(query_gen=False, **overrides)
 
 
+def _judge_plan(**overrides):
+    from asago_policy_mapper.extract.plan import resolve_plan
+
+    return resolve_plan(_judge_retrieval(**overrides), prefilter=False, explicit=frozenset())
+
+
 def test_run_judge_no_judge_auto_promotes_borderline(mock_config):
     """With no_judge, every borderline candidate joins accepted and borderline_judged."""
     cr = _chunk_result_with_borderline()
     retrieval = _judge_retrieval(no_judge=True)
 
-    (updated,) = _run_judge([cr], [], MagicMock(), mock_config, retrieval, [])
+    (updated,) = _run_judge([cr], [], MagicMock(), mock_config, retrieval, [], _judge_plan(no_judge=True))
 
     assert [c.risk_id for c in updated.borderline_judged] == ["R-003"]
     assert [c.risk_id for c in updated.accepted] == ["R-001", "R-003"]
@@ -1179,7 +1181,7 @@ def test_run_judge_no_judge_skips_chunks_without_borderline(mock_config):
     )
     retrieval = _judge_retrieval(no_judge=True)
 
-    (updated,) = _run_judge([cr], [], MagicMock(), mock_config, retrieval, [])
+    (updated,) = _run_judge([cr], [], MagicMock(), mock_config, retrieval, [], _judge_plan(no_judge=True))
 
     assert updated.borderline_judged == []
     assert [c.risk_id for c in updated.accepted] == ["R-001"]
@@ -1204,7 +1206,9 @@ def test_run_judge_cross_encoder_judges_via_thread_pool(mock_config, monkeypatch
     retrieval = _judge_retrieval()
     contexts = ["context zero", "context one"]
 
-    updated0, updated1 = _run_judge([cr0, cr1], [], MagicMock(), mock_config, retrieval, [], chunk_contexts=contexts)
+    updated0, updated1 = _run_judge(
+        [cr0, cr1], [], MagicMock(), mock_config, retrieval, [], _judge_plan(), chunk_contexts=contexts
+    )
 
     assert judged_by_chunk[0] == ("judge_risk", 15, "context zero")
     assert judged_by_chunk[1] == ("judge_risk", 15, "context one")
@@ -1247,7 +1251,7 @@ def test_run_judge_cross_encoder_without_borderline_makes_no_calls(mock_config, 
     )
     retrieval = _judge_retrieval()
 
-    _run_judge([cr], [], MagicMock(), mock_config, retrieval, [])
+    _run_judge([cr], [], MagicMock(), mock_config, retrieval, [], _judge_plan())
 
     assert submitted == []
     assert cr.stats["auto_accepted"] == 1
