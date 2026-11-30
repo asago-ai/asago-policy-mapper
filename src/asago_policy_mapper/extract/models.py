@@ -34,7 +34,10 @@ class ScoredCandidate(BaseModel):
     cross_encoder_score: float = 0.0
     rrf_score: float = 0.0
     rerank_source: Literal["cross_encoder", "colbert"] | None = None
+    rerank_unscored: bool = False
     accepted_by: ACCEPTED_BY | None = None
+
+    _reject_nan_score = field_validator("cross_encoder_score")(_reject_nan)
 
 
 DPV_RISK_CONTROLS = Literal[
@@ -174,6 +177,7 @@ class ChunkSummary(BaseModel):
     borderline: int
     discarded: int
     bm25_rescued: int = 0
+    rerank_unscored: int = 0
     accepted_risk_ids: list[str] = []
 
 
