@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 from typing_extensions import TypedDict
@@ -232,13 +232,13 @@ class FilteredCandidate(BaseModel):
 
 
 class DecisionCallRecord(BaseModel):
-    """One decision-stage call: request body, decision log, and synthesized flag."""
+    """One decision-stage call: request bodies, optional response readouts, and decision log."""
 
     stage: str
     chunk_index: int
-    request: dict | list
+    requests: list[Any]
     decision: DecisionLog | None = None
-    synthesized: bool = False
+    responses: list[Any] | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class RemovedVariantGroup(BaseModel):

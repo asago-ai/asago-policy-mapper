@@ -283,11 +283,43 @@ Outputs `risk-extraction.json` and `risk-extraction.html` report. Use `--output-
 
 The result metadata also carries `metadata.run_plan`: the requested retrieval settings (`requested`, every flag as passed), the resolved plan the run actually followed (`effective`: candidate source, reranker, judge mode, the stage gates, and the LLM stages in run order), and `warnings` for options that were redundant or ignored in that combination (for example `--no-judge` with `--no-cross-encoder`). Planned is not executed: a stage listed in the plan may still be skipped at runtime (no client, a catalog without variants). When a flag combination leaves no stage that calls an LLM, `--base-url`/`--model` become optional; when some stage still needs one and the endpoint is missing, the error names exactly those stages. `--rrf-min-score` is a floor, not a switch: it filters fused candidates when the cross-encoder is off (per chunk) and on every query-generation search (which never rerank), and it is ignored in per-chunk cross-encoder mode. Zero drops the per-chunk floor (every fused candidate passes there); the query-generation searches substitute the default 0.015 floor either way. Negative values are rejected at validation. `--judge-context-tokens N` (default 0) gives the judge its own context budget: when positive, the judge reads contexts built under that budget instead of the grounding context, which grounding and the prefilter keep unchanged.
 
-`--prefilter-profile PATH` (env var `POLICY_MAPPER_PREFILTER_PROFILE`) turns on the opt-in pre-grounding filter. The profile is a YAML mapping of the HTTP probability endpoint's fields (`base_url`, `model`, `api_key_env`, `timeout_s`, `max_batch`) plus `threshold`; the API key itself is read from the environment variable named by `api_key_env`, never from the profile. `base_url` must be an http(s) URL with a host, `timeout_s` must be greater than 0, and an offsite endpoint whose `api_key_env` variable is unset fails at load. The filter runs once per chunk over the accepted candidates after the judge, using exactly the grounding context, and drops candidates whose grounding probability is at or below the threshold; timeouts, invalid answers and assessor exceptions keep the candidate (fail-open). It requires grounding (it is refused with `--no-grounding`) and the `decision` extra. With the filter on, the result carries `decision_calls` (the exact request bodies, without credentials, and the decision log for each chunk; a request the assessor built for the record instead of sending — a replayed run, or a chunk where the assessor failed before sending — has the call record's `synthesized` field set to true, so the body itself stays exactly the request data) and drops in `grounding_filtered_candidates` with `dropped_by: "prefilter"`, their score and the rule's reason; `retrieval_stats.prefilter_dropped` counts them, and `retrieval_stats.grounding_filtered` counts only candidates grounding itself rejected (the two never overlap); `metadata.prefilter` records the assessor, rule, threshold, endpoint host, offsite flag and fields sent. A run with no documents or an empty risk catalog short-circuits before the filter stage and carries none of these fields; a filter-on run with nothing to assess carries `decision_calls` as an empty list and `prefilter_ran: true`, the same presence convention `retrieval_stats.prefilter_dropped` uses. Expansion is not blacklisted: `expansion_stats.prefilter_reentered` counts dropped catalog ids expansion proposes again, `prefilter_reentered_grounded` those that then grounded, and `prefilter_reentered_parents` dropped synthetic parents (a dropped parent counts as its member variant ids). With the filter off, none of these fields appear and the output is unchanged. `--no-prefilter` turns the filter off, overriding both `POLICY_MAPPER_PREFILTER_PROFILE` and `--prefilter-profile`.
+`--prefilter-profile PATH` (env var `POLICY_MAPPER_PREFILTER_PROFILE`) turns on the opt-in pre-grounding filter. `--no-prefilter` turns it off, overriding both the env var and the flag.
+
+**Profile**
+
+- The profile is a YAML mapping of the HTTP probability endpoint's fields (`base_url`, `model`, `api_key_env`, `timeout_s`, `max_batch`) plus `threshold`.
+- The API key itself is read from the environment variable named by `api_key_env`, never from the profile.
+- `base_url` must be an http(s) URL with a host, and `timeout_s` must be greater than 0.
+- An offsite endpoint whose `api_key_env` variable is unset fails at load.
+- The filter requires grounding (it is refused with `--no-grounding`) and the `decision` extra.
+
+**Behavior**
+
+- The filter runs once per chunk over the accepted candidates after the judge, using exactly the grounding context.
+- It drops candidates whose grounding probability is at or below the threshold.
+- Timeouts, invalid answers and assessor exceptions keep the candidate (fail-open).
+- Expansion is not blacklisted: `expansion_stats.prefilter_reentered` counts dropped catalog ids expansion proposes again, `prefilter_reentered_grounded` those that then grounded, and `prefilter_reentered_parents` dropped synthetic parents (a dropped parent counts as its member variant ids).
+
+**Output with the filter on**
+
+- `decision_calls` carries, for each chunk:
+  - `requests`: the request bodies, one per batch, without credentials. HTTP providers record their exact bodies; the local arm records a digest and length.
+  - `responses`: what the assessors record, one entry per batch. Every HTTP provider records its decoded responses, with usage readouts like token spend and truncation. A failed batch records an explicit error object with the reason and HTTP status. Assessors that record none omit the field.
+  - the decision log.
+- Drops appear in `grounding_filtered_candidates` with `dropped_by: "prefilter"`, their score and the rule's reason.
+- `retrieval_stats.prefilter_dropped` counts the drops, and `retrieval_stats.grounding_filtered` counts only candidates grounding itself rejected (the two never overlap).
+- `metadata.prefilter` records the assessor, rule, threshold, endpoint host (an HTTP assessor's, whether local or offsite; unset for in-process assessors), offsite flag and fields sent.
+- A run with no documents or an empty risk catalog short-circuits before the filter stage and carries none of these fields.
+- A filter-on run with nothing to assess carries `decision_calls` as an empty list and `prefilter_ran: true`, the same presence convention `retrieval_stats.prefilter_dropped` uses.
+- With the filter off, none of these fields appear and the output is unchanged.
 
 For Jev-protocol (System One Noul) endpoints — TypeSafe's hosted API or any self-hosted Jev-compatible server — `asago_policy_mapper.assessors.jev` provides `JevProbabilityAssessor` over `ProbabilityEndpoint`, translating `{context, cases}` onto `POST /v1/systemone` (chunk context as `state`, one Noul question per case keyed by risk id, and `answers[qid].noul` read back as the score). Like `http`, `provider: jev` requires explicit `base_url`, `model`, and `api_key_env` (for TypeSafe's hosted endpoint, set `base_url: https://api.typesafe.ai`, `model: jev-latest`, `api_key_env: POLICY_MAPPER_JEV_API_KEY`); the key travels in the `Authorization: Bearer` header only, never in a request body or a log. A 200 response carrying an `error` object instead of `answers` marks every case as an error with the error text in the detail; ids in the answers that were not asked are recorded in `unmatched_ids` with the credential redacted, and the mapping declares its `fields_sent` (chunk context, question, criterion, risk name, risk description) so `metadata.prefilter` reports the actual exchange.
 
-Each risk records how it was accepted (`accepted_by`: `rank`, `threshold`, `rrf`, `query_gen`, `llm_judge`, `auto_promoted`, or `expansion`), where its confidence came from (`confidence_source`: `cross_encoder`, `colbert`, `rrf`, or `none`), and why its causal chain is missing when it is (`causal_status`: `no_evidence`, `empty_answer`, `validation_exhausted`, or a `disabled_*` value naming the skip reason — synthesis off, no client, or no grounding, which wins over the synthesis flag). RRF values are ranking scores, not calibrated confidences; null confidence means the score was never calculated for that candidate. Each causal field carries a `causal_provenance` object (`{"source": "generated"}` from LLM synthesis or `{"source": "catalog", "risk_id": ...}` from the built-in tables, the ID naming the table entry used); a field with no entry was supplied by neither.
+The profile's optional `provider` key selects the mapping: absent or `http` builds the generic HTTP assessor (the behavior above), `provider: jev` the Jev mapping, and `provider: laya` the local arm. Every HTTP provider profile (`http`, `jev`) declares `base_url`, `model`, and `api_key_env` explicitly so policy text is never routed to an implicit host; an offsite endpoint whose key variable is unset fails at profile load rather than sending policy text unauthenticated. An unknown provider fails validation naming the valid set.
+
+For the Laya local arm, `asago_policy_mapper.assessors.laya` provides `LayaModelConfig` and `LayaProbabilityAssessor`: an in-process assessor (not HTTP) over the laya-mlx typed-decision model, whose `noul` question type returns a calibrated P(true) from one bidirectional pass on Apple Silicon. The default checkpoint is `aac6fef/laya-multilingual-mlx` (1024-token context; the English `aac6fef/laya-mlx` has 512 and truncates our grounding contexts far harder), the default `max_batch` is 16 (bounding the question count per forward pass), and `sends_offsite` is always false — nothing leaves the machine. laya-mlx is an ad-hoc, out-of-band install (`VIRTUAL_ENV=<venv> UV_NO_CONFIG=1 uv pip install laya-mlx`), never in `pyproject.toml` or `uv.lock`, and `uv sync` removes it, so reinstall after syncing. A `provider: laya` profile accepts only `model`, `max_batch` and `threshold`: the arm runs in process, so `base_url`, `api_key_env` and `timeout_s` are refused rather than ignored, and `metadata.prefilter.endpoint_host` stays unset. Its context limit counts state and instructions together and head-truncates oversized states, budgeting each question row independently; the assessor records laya's `usage` (`state_tokens_dropped`, `truncated`) in its exchange, and `decision_calls[].responses` carries it into the run's output so runs can measure the loss. A failed batch records an error object with the exception text.
+
+Each risk records how it was accepted (`accepted_by`: `rank`, `threshold`, `rrf`, `query_gen`, `llm_judge`, `auto_promoted`, or `expansion`), where its confidence came from (`confidence_source`: `cross_encoder`, `colbert`, `rrf`, or `none`), and why its causal chain is missing when it is (`causal_status`: `no_evidence`, `empty_answer`, `validation_exhausted`, or `disabled`). RRF values are ranking scores, not calibrated confidences; null confidence means the score was never calculated for that candidate. Each causal field carries a `causal_provenance` label (`generated` from LLM synthesis or `catalog` from the built-in tables); a field with no label was supplied by neither.
 
 ### Evaluate against ground truth
 
@@ -353,12 +385,11 @@ uv run asago-policy-mapper extract policy.pdf -o output/ \
   --prefilter-profile prefilter.yaml \
   --base-url <url> --model <model>
 
-# Jev (TypeSafe System One) prefilter: construct the mapping in Python and
-# pass it as the assessor. --prefilter-profile stays generic (it always
-# builds the {context, items} HTTP assessor); the Jev classes translate
-# onto POST /v1/systemone. The API key is read from the env var named by
-# api_key_env (default POLICY_MAPPER_JEV_API_KEY) at runtime, never from
-# code or a profile:
+# Jev (TypeSafe System One or self-hosted Jev-compatible) prefilter: select
+# the mapping in the profile with `provider: jev` plus explicit `base_url`,
+# `model`, and `api_key_env` (for TypeSafe hosted: https://api.typesafe.ai,
+# jev-latest, POLICY_MAPPER_JEV_API_KEY). The API key is read from the env
+# var named by api_key_env at runtime, never from code or a profile.
 #
 #   from asago_policy_mapper.assessors.http_probability import ProbabilityEndpoint
 #   from asago_policy_mapper.assessors.jev import JevProbabilityAssessor
@@ -368,6 +399,12 @@ uv run asago-policy-mapper extract policy.pdf -o output/ \
 #   endpoint = ProbabilityEndpoint(base_url="https://api.typesafe.ai", model="jev-latest", api_key_env="POLICY_MAPPER_JEV_API_KEY")
 #   assessor = JevProbabilityAssessor(endpoint)
 #   prefilter = GroundingPrefilter(assessor=assessor, rule=DropThreshold(assessor, threshold=0.10))
+#   # prefilter-jev.yaml
+#   provider: jev
+#   threshold: 0.10
+#
+#   uv run asago-policy-mapper extract policy.pdf -o output/ \
+#     --prefilter-profile prefilter-jev.yaml --base-url <url> --model <model>
 
 # Rebuild mitigation index (after data file changes)
 python scripts/build_mitigation_index.py
