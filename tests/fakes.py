@@ -16,7 +16,15 @@ import pytest
 from asago_policy_mapper.assessors.replay import context_sha256
 from asago_policy_mapper.extract.models import EvidenceSpan, RetrievalScores, RiskMatch, ScoredCandidate
 from asago_policy_mapper.llm import CallOutcome, LLMConfig, StructuredOutputMode, TokenTracker, create_client
-from asago_policy_mapper.screening import DecisionCase, ProbabilityAnswer
+from asago_policy_mapper.screening import (
+    Answer,
+    AnswerBatch,
+    AssessorMeta,
+    DecisionCase,
+    NoAnswer,
+    ProbabilityAnswer,
+    Question,
+)
 
 
 def make_candidate(
@@ -238,3 +246,219 @@ def fixture_row(
         "candidates": [fixture_candidate(rid) for rid in candidate_ids],
         "grounded_ids": list(grounded),
     }
+
+
+class StubIndex:
+    """In-memory retrieval index stub avoiding embedding/cross-encoder loads."""
+
+    def __init__(
+        self,
+        candidates: Sequence[ScoredCandidate] = (),
+        *,
+        variant_map: dict[str, list[dict[str, Any]]] | None = None,
+        taxonomies: dict[str, str] | None = None,
+        risks: Sequence[Any] = (),
+    ):
+        self._candidates = list(candidates)
+        self.variant_map = dict(variant_map or {})
+        self._taxonomies = dict(taxonomies or {})
+        self.risks = list(risks)
+        self.search_calls: list[dict[str, Any]] = []
+
+    def hybrid_search(
+        self,
+        query: str,
+        top_k: int = 50,
+        bm25_rescue_rank: int = 0,
+        rrf_min_score: float = 0.0,
+        *,
+        use_reranker: bool = True,
+    ) -> list[ScoredCandidate]:
+        self.search_calls.append(
+            {
+                "query": query,
+                "top_k": top_k,
+                "bm25_rescue_rank": bm25_rescue_rank,
+                "rrf_min_score": rrf_min_score,
+                "use_reranker": use_reranker,
+            }
+        )
+        return list(self._candidates)
+
+    def get_taxonomy(self, rid: str) -> str:
+        return self._taxonomies.get(rid, "test-taxonomy")
+
+    def expand_variants(self, candidates: Sequence[ScoredCandidate]) -> list[ScoredCandidate]:
+        expanded: list[ScoredCandidate] = []
+        for c in candidates:
+            members = self.variant_map.get(c.risk_id)
+            if members:
+                for m in members:
+                    expanded.append(
+                        ScoredCandidate(
+                            risk_id=m["risk_id"],
+                            risk_name=m["name"],
+                            risk_description=m["description"],
+                            bm25_rank=c.bm25_rank,
+                            embedding_distance=c.embedding_distance,
+                            cross_encoder_score=c.cross_encoder_score,
+                            rrf_score=c.rrf_score,
+                        )
+                    )
+            else:
+                expanded.append(c)
+        return expanded
+
+
+class ScriptedAssessor:
+    """Protocol-conforming probability assessor backed by a probability map or callback."""
+
+    answer_types: frozenset[type[Answer]] = frozenset({ProbabilityAnswer, NoAnswer})
+
+    def __init__(
+        self,
+        scores: dict[str, float | tuple[Answer, ...]]
+        | Callable[[Question, str, Sequence[DecisionCase]], AnswerBatch]
+        | None = None,
+        *,
+        assessor_id: str = "scripted:test",
+        sends_offsite: bool = False,
+        in_process: bool = False,
+        endpoint_host: str | None = "localhost",
+        fields_sent: tuple[str, ...] = ("chunk_context", "risk_name", "risk_description"),
+        redacts_escaping_exceptions: bool = False,
+        error: Exception | None = None,
+        exchange: dict[str, Any] | None = None,
+        unmatched_ids: tuple[str, ...] = (),
+        latency_ms: float = 1.5,
+    ):
+        self._scores = scores if scores is not None else {}
+        self._error = error
+        self._exchange = exchange
+        self._unmatched_ids = unmatched_ids
+        self._latency_ms = latency_ms
+        self.assessor_id = assessor_id
+        self.sends_offsite = sends_offsite
+        self.prompt_name = "prefilter"
+        self.meta = AssessorMeta(
+            assessor_id=assessor_id,
+            sends_offsite=sends_offsite,
+            in_process=in_process,
+            endpoint_host=endpoint_host,
+            fields_sent=fields_sent,
+            redacts_escaping_exceptions=redacts_escaping_exceptions,
+        )
+        self.calls: list[tuple[Question, str, list[DecisionCase]]] = []
+
+    def assess(self, question: Question, context: str, cases: Sequence[DecisionCase]) -> AnswerBatch:
+        self.calls.append((question, context, list(cases)))
+        if self._error is not None:
+            raise self._error
+        if callable(self._scores):
+            return self._scores(question, context, cases)
+        answers: dict[str, tuple[Answer, ...]] = {}
+        for case in cases:
+            val = self._scores.get(case.risk_id)
+            if val is None:
+                continue
+            answers[case.risk_id] = val if isinstance(val, tuple) else (ProbabilityAnswer(val),)
+        return AnswerBatch(
+            answers=answers,
+            unmatched_ids=self._unmatched_ids,
+            latency_ms=self._latency_ms,
+            latency_recorded=True,
+            exchange=self._exchange,
+        )
+
+
+def make_fake_ground(
+    grounded_ids: set[str] | None = None,
+    *,
+    seen_ids: list[list[str]] | None = None,
+    seen_contexts: list[str] | None = None,
+):
+    """Build a ``ground_and_extract_evidence`` stub recording seen candidate ids/contexts."""
+
+    def _ground(
+        chunk_text: str,
+        candidates: list[ScoredCandidate],
+        client,
+        model: str,
+        document: str,
+        chunk_index: int,
+        page: int | None = None,
+        section: str | None = None,
+        *,
+        records=None,
+        max_batch_size: int = 0,
+    ) -> dict[str, tuple[list[EvidenceSpan], str]]:
+        if seen_ids is not None:
+            seen_ids.append([c.risk_id for c in candidates])
+        if seen_contexts is not None:
+            seen_contexts.append(chunk_text)
+        out: dict[str, tuple[list[EvidenceSpan], str]] = {}
+        for c in candidates:
+            if grounded_ids is None or c.risk_id in grounded_ids:
+                out[c.risk_id] = (
+                    [EvidenceSpan(text=chunk_text[:40] or "quote", document=document, chunk_index=chunk_index)],
+                    "high",
+                )
+        return out
+
+    return _ground
+
+
+class FakeRisk:
+    """Minimal Nexus risk stub for CLI and pipeline tests."""
+
+    def __init__(
+        self,
+        risk_id: str = "atlas-r1",
+        name: str = "Risk 1",
+        description: str = "Risk description.",
+        taxonomy: str = "ibm-risk-atlas",
+        is_part_of: str = "",
+    ):
+        self.id = risk_id
+        self.name = name
+        self.description = description
+        self.isDefinedByTaxonomy = taxonomy
+        self.tag = risk_id
+        self.isPartOf = is_part_of
+
+
+class FakeNexus:
+    """Minimal AIAtlasNexus stub returning a fixed risk list."""
+
+    def __init__(self, base_dir=None, risks: Sequence[Any] | None = None):
+        self.base_dir = base_dir
+        self._risks = list(risks) if risks is not None else [FakeRisk()]
+
+    def get_all_risks(self) -> list[Any]:
+        return list(self._risks)
+
+
+def validate_extract_kwargs(policy_file, **overrides) -> dict[str, Any]:
+    """Return a valid kwargs dict for ``cli._validate_extract_options`` with overrides."""
+    base: dict[str, Any] = {
+        "output_format": "json",
+        "policy_files": [policy_file],
+        "base_url": "http://localhost:8000/v1",
+        "model": "test-model",
+        "no_judge": False,
+        "no_grounding": False,
+        "expand_siblings": False,
+        "query_gen": False,
+        "prefilter_profile": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def patch_pipeline(monkeypatch, index: StubIndex, *, ground_fn=None) -> None:
+    """Patch pipeline index construction (and optionally grounding) for fast unit tests."""
+    from asago_policy_mapper.extract import pipeline
+
+    monkeypatch.setattr(pipeline, "_build_risk_index", lambda risks, retrieval: index)
+    if ground_fn is not None:
+        monkeypatch.setattr(pipeline, "ground_and_extract_evidence", ground_fn)

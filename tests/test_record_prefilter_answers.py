@@ -180,3 +180,30 @@ def test_record_answers_script_rejects_empty_fixtures(tmp_path):
     )
     assert completed.returncode == 1
     assert "no fixture rows" in completed.stderr
+
+
+def test_record_answers_script_accepts_profile(tmp_path, monkeypatch):
+    """--profile loads a YAML profile via prefilter_config and builds its assessor."""
+    import yaml
+    from fakes import ScriptedAssessor
+
+    from scripts import record_prefilter_answers as mod
+
+    fixtures = write_jsonl(tmp_path / "fixtures.jsonl", [fixture_row("p", "ctx", ["R-1"])])
+    answers = tmp_path / "answers.jsonl"
+    profile = tmp_path / "pf.yaml"
+    profile.write_text(yaml.safe_dump({"base_url": "http://localhost:8090", "model": "m1", "api_key_env": "K"}))
+
+    built = []
+    assessor = ScriptedAssessor({"R-1": 0.42})
+
+    def fake_build(prof):
+        built.append(prof)
+        return assessor
+
+    monkeypatch.setattr(mod, "build_prefilter_assessor", fake_build)
+    assert mod.main([str(fixtures), str(answers), "--profile", str(profile)]) == 0
+    assert len(built) == 1
+    assert built[0].model == "m1"
+    rows = [json.loads(line) for line in answers.read_text().splitlines() if line.strip()]
+    assert rows[0]["p"] == 0.42

@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -127,6 +127,13 @@ class Assessor(Protocol):
     def assess(self, question: Question, context: str, cases: Sequence[DecisionCase]) -> AnswerBatch: ...
 
 
+@runtime_checkable
+class RequestPreviewer(Protocol):
+    """Optional capability for assessors that can synthesize an unsent request preview."""
+
+    def preview_request(self, question: Question, context: str, cases: Sequence[DecisionCase]) -> dict[str, Any]: ...
+
+
 class Rule(Protocol):
     """Reduces an ``AnswerBatch`` into keep/drop decisions."""
 
@@ -179,26 +186,34 @@ def _format_threshold(threshold: float) -> str:
     return two if float(two) == threshold else repr(threshold)
 
 
+DEFAULT_THRESHOLD = 0.10
+
+
 class DropThreshold:
     """Rule ``drop-threshold/1``: drop when every probability is <= threshold; fail open otherwise."""
 
     rule_id: str = "drop-threshold/1"
 
-    def __init__(self, assessor, threshold: float = 0.10):
+    @staticmethod
+    def validate_threshold(value: object) -> float:
+        """Validate a threshold in [0, 1] and return it as float."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"DropThreshold threshold must be a number; got {value!r}")
+        if not 0.0 <= value <= 1.0:
+            # Value comparison before float() so huge ints compare by value instead of overflowing;
+            # NaN fails this comparison too.
+            raise ValueError(f"DropThreshold threshold must be in [0, 1]; got {value!r}")
+        return float(value)
+
+    def __init__(self, assessor, threshold: float = DEFAULT_THRESHOLD):
         answer_types = getattr(assessor, "answer_types", None) or frozenset()
         if ProbabilityAnswer not in answer_types:
             raise TypeError(
                 f"DropThreshold requires an assessor that emits ProbabilityAnswer; "
                 f"got answer_types={sorted(t.__name__ for t in answer_types) or 'none'}"
             )
-        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
-            raise TypeError(f"DropThreshold threshold must be a number; got {threshold!r}")
-        if not 0.0 <= threshold <= 1.0:
-            # Value comparison before float() so huge ints compare by value instead of overflowing;
-            # NaN fails this comparison too.
-            raise ValueError(f"DropThreshold threshold must be in [0, 1]; got {threshold!r}")
         self.assessor = assessor
-        self.threshold = threshold
+        self.threshold = self.validate_threshold(threshold)
 
     def decide(self, cases: Sequence[DecisionCase], batch: AnswerBatch) -> list[Decision]:
         return [self._decide_case(case, batch.answers.get(case.risk_id, ())) for case in cases]

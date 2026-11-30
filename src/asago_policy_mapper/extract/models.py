@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ScoredCandidate(BaseModel):
@@ -82,6 +82,7 @@ class RetrievalStats(BaseModel):
     llm_judged: int
     auto_promoted: int = 0
     grounding_filtered: int
+    prefilter_dropped: int | None = Field(default=None, exclude_if=lambda v: v is None)
     timing_ms: dict[str, float] = {}
 
 
@@ -144,6 +145,19 @@ class FilteredCandidate(BaseModel):
     bm25_rank: int = 0
     accepted_by: str
     chunk_index: int
+    dropped_by: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    score: float | None = Field(default=None, exclude_if=lambda v: v is None)
+    reason: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class DecisionCallRecord(BaseModel):
+    """One decision-stage call: request body, decision log, and synthesized flag."""
+
+    stage: str
+    chunk_index: int
+    request: dict | list
+    decision: DecisionLog | None = None
+    synthesized: bool = False
 
 
 class ExtractionResult(BaseModel):
@@ -156,6 +170,7 @@ class ExtractionResult(BaseModel):
     chunks: list[ChunkSummary] = []
     llm_calls: list[LLMCallRecord] = []
     grounding_filtered_candidates: list[FilteredCandidate] = []
+    decision_calls: list[DecisionCallRecord] | None = Field(default=None, exclude_if=lambda v: v is None)
     eval: dict | None = None
 
 

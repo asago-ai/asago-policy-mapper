@@ -28,7 +28,11 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from asago_policy_mapper.assessors.http_probability import HttpProbabilityAssessor, ProbabilityEndpoint
+from asago_policy_mapper.extract.prefilter_config import (
+    HttpPrefilterProfile,
+    build_prefilter_assessor,
+    load_prefilter_profile,
+)
 from asago_policy_mapper.screening import (
     GROUNDING_LIKELIHOOD_QUESTION_V1,
     DecisionCase,
@@ -131,8 +135,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Record prefilter answers for saved fixtures")
     parser.add_argument("fixtures", type=Path, help="fixtures JSONL from build_prefilter_fixtures.py")
     parser.add_argument("answers", type=Path, help="output answers JSONL for ReplayAssessor and eval_prefilter.py")
-    parser.add_argument("--base-url", required=True, help="probability endpoint base URL")
-    parser.add_argument("--model", required=True, help="model name the endpoint serves")
+    parser.add_argument("--profile", type=Path, default=None, help="YAML prefilter profile (overrides endpoint flags)")
+    parser.add_argument("--base-url", default=None, help="probability endpoint base URL")
+    parser.add_argument("--model", default=None, help="model name the endpoint serves")
     parser.add_argument(
         "--api-key-env", default="PROB_API_KEY", help="env var holding the API key (default: %(default)s)"
     )
@@ -147,14 +152,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {args.fixtures} has no fixture rows", file=sys.stderr)
         return 1
 
-    endpoint = ProbabilityEndpoint(
-        base_url=args.base_url,
-        model=args.model,
-        api_key_env=args.api_key_env,
-        timeout_s=args.timeout_s,
-        max_batch=args.max_batch,
-    )
-    assessor = HttpProbabilityAssessor(endpoint)
+    if args.profile is not None:
+        profile = load_prefilter_profile(args.profile)
+    else:
+        if not args.base_url or not args.model:
+            parser.error("--base-url and --model are required when --profile is not provided")
+        profile = HttpPrefilterProfile(
+            base_url=args.base_url,
+            model=args.model,
+            api_key_env=args.api_key_env,
+            timeout_s=args.timeout_s,
+            max_batch=args.max_batch,
+        )
+    assessor = build_prefilter_assessor(profile)
     written, skipped = record_to_file(rows, assessor, args.answers)
     print(f"Wrote {written} answer rows ({skipped} already recorded, skipped) to {args.answers}")
     return 0

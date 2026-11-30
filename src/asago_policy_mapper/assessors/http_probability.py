@@ -181,7 +181,7 @@ class HttpProbabilityAssessor:
     def assess(self, question: Question, context: str, cases: Sequence[DecisionCase]) -> AnswerBatch:
         secret = self._api_key
         batches = self._codec.batch_cases(cases, self.endpoint.max_batch) if cases else []
-        with self._client_scope(bool(cases)) as client:
+        with self._client_scope(bool(cases), secret) as client:
             return run_batched_assessment(
                 cases,
                 batches,
@@ -193,11 +193,14 @@ class HttpProbabilityAssessor:
             )
 
     @contextlib.contextmanager
-    def _client_scope(self, needed: bool):
+    def _client_scope(self, needed: bool, secret: str):
         if not needed:
             yield None
             return
-        client = self._open_client()
+        try:
+            client = self._open_client()
+        except Exception as error:
+            raise redact_exception(error, secret) from None
         try:
             yield client
         finally:
