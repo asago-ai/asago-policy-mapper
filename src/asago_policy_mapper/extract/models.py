@@ -99,6 +99,29 @@ class ChunkSummary(BaseModel):
     accepted_risk_ids: list[str] = []
 
 
+class DecisionItem(BaseModel):
+    """One risk's raw assessor answers and reduced keep/drop verdict."""
+
+    risk_id: str
+    answers: list[dict]
+    keep: bool
+    reason: str
+
+
+class DecisionLog(BaseModel):
+    """Decision seam record of one keep/drop reduction."""
+
+    question_id: str
+    question_version: str
+    prompt_name: str
+    prompt_sha256: str
+    assessor_id: str
+    rule_id: str
+    latency_ms: float
+    items: list[DecisionItem]
+    unmatched_ids: list[str] = []
+
+
 class LLMCallRecord(BaseModel):
     call_id: str
     stage: Literal["judge", "grounding", "variant_grounding", "causal_synthesis", "query_gen"]
@@ -109,6 +132,7 @@ class LLMCallRecord(BaseModel):
     duration_ms: float
     result_summary: str
     prompt_shortenings: list[dict] = []
+    decision: DecisionLog | None = None
 
 
 class FilteredCandidate(BaseModel):
@@ -133,16 +157,6 @@ class ExtractionResult(BaseModel):
     llm_calls: list[LLMCallRecord] = []
     grounding_filtered_candidates: list[FilteredCandidate] = []
     eval: dict | None = None
-
-
-class _JudgeVerdict(BaseModel):
-    risk_id: str
-    relevant: bool
-    justification: str
-
-
-class _JudgeVerdicts(BaseModel):
-    items: list[_JudgeVerdict]
 
 
 class _GroundingVerdict(BaseModel):
