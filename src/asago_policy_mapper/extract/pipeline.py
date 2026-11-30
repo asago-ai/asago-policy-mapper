@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 from asago_policy_mapper.extract.attribute import (
     _counts_causal,
@@ -33,6 +33,7 @@ from asago_policy_mapper.extract.models import (
     ExtractionResult,
     FilteredCandidate,
     LLMCallRecord,
+    RemovedVariantGroup,
     RetrievalConfig,
     RetrievalScores,
     RetrievalStats,
@@ -366,6 +367,16 @@ def _variant_context_span(evidence: list[EvidenceSpan]) -> EvidenceSpan | None:
     return min(attributed, key=_variant_evidence_key)
 
 
+def _assert_no_synthetic_parents(merged, variant_map, *, check: bool) -> None:
+    """Raise PipelineInvariantError if any collapsed synthetic parent reaches the output."""
+    if not variant_map or not check:
+        return
+    parent_ids = set(variant_map)
+    leaked = [m.risk_id for m in merged if m.risk_id in parent_ids]
+    if leaked:
+        raise PipelineInvariantError(f"Synthetic parent risk ids reached the output: {sorted(set(leaked))}")
+
+
 def _ground_variants_one(
     parent_match,
     chunks,
@@ -375,22 +386,15 @@ def _ground_variants_one(
     records,
     chunk_contexts=None,
     chunk_context_indices=None,
-):
+) -> tuple[RiskMatch, dict, bool]:
     """Run variant-selective grounding for a single parent-level match."""
     parent_id = parent_match.risk_id
     variants = variant_map.get(parent_id, [])
-    if not variants:
-        return parent_match, {}
+    best_ev = _variant_context_span(parent_match.evidence) if variants else None
+    if best_ev is None:
+        return parent_match, {}, False
 
-    evidence = parent_match.evidence
-    if not evidence:
-        return parent_match, {}
-
-    best_ev = _variant_context_span(evidence)
-    if best_ev is None or best_ev.chunk_index is None:
-        return parent_match, {}
-
-    ci = best_ev.chunk_index
+    ci = cast(int, best_ev.chunk_index)
     chunk = chunks[ci]
     grounded = ground_variants(
         chunk_text=_stage_context(chunk_contexts, ci, chunks),
@@ -407,7 +411,7 @@ def _ground_variants_one(
         records=records,
         source_windows=_resolve_source_windows(chunk_context_indices, ci, chunks),
     )
-    return parent_match, grounded
+    return parent_match, grounded, True
 
 
 def _variant_stub(variant_id, variant_info, parent_match):
@@ -432,6 +436,68 @@ def _variant_stub(variant_id, variant_info, parent_match):
     )
 
 
+class _ParentOutcome:
+    """Aggregate one parent group's variant grounding across chunk matches."""
+
+    def __init__(self) -> None:
+        self.grounded_variant_ids: list[str] = []
+        self.attempted = False
+
+    def record(self, grounded: dict, attempted: bool) -> None:
+        if grounded:
+            self.grounded_variant_ids.extend(grounded)
+        if attempted:
+            self.attempted = True
+
+    @property
+    def removed_reason(self) -> Literal["no_variant_grounded", "no_parent_evidence"] | None:
+        if self.grounded_variant_ids:
+            return None
+        return "no_variant_grounded" if self.attempted else "no_parent_evidence"
+
+
+def _variant_info(variants, variant_id):
+    for v in variants:
+        if v["risk_id"] == variant_id:
+            return v
+    return None
+
+
+def _removed_group_records(
+    outcomes: dict[str, _ParentOutcome], variant_map, stage: Literal["grounding", "expansion"]
+) -> list[RemovedVariantGroup]:
+    removed: list[RemovedVariantGroup] = []
+    for parent_id in sorted(outcomes):
+        reason = outcomes[parent_id].removed_reason
+        if reason is None:
+            continue
+        variants = variant_map[parent_id]
+        attempted = [v["risk_id"] for v in variants] if reason == "no_variant_grounded" else []
+        removed.append(
+            RemovedVariantGroup(
+                parent_id=parent_id,
+                stage=stage,
+                reason=reason,
+                attempted_variant_ids=attempted,
+            )
+        )
+    return removed
+
+
+def _reconcile_removed_groups(
+    removed: list[RemovedVariantGroup], merged: list[RiskMatch], variant_map
+) -> list[RemovedVariantGroup]:
+    """Drop removal records whose member variants survived in the final merged output."""
+    if not removed:
+        return removed
+    output_ids = {m.risk_id for m in merged}
+    kept = [r for r in removed if not ({v["risk_id"] for v in variant_map.get(r.parent_id, [])} & output_ids)]
+    dropped = len(removed) - len(kept)
+    if dropped:
+        logger.info("Removed-variant records reconciled against output: %d dropped (re-entered via expansion)", dropped)
+    return kept
+
+
 def _run_variant_grounding(
     grounded_matches,
     chunks,
@@ -442,7 +508,9 @@ def _run_variant_grounding(
     chunk_contexts=None,
     chunk_context_indices=None,
     max_workers=4,
-):
+    *,
+    stage: Literal["grounding", "expansion"],
+) -> tuple[list[RiskMatch], list[RemovedVariantGroup]]:
     parent_matches = []
     non_parent_matches = []
     for m in grounded_matches:
@@ -452,7 +520,7 @@ def _run_variant_grounding(
             non_parent_matches.append(m)
 
     if not parent_matches:
-        return grounded_matches
+        return grounded_matches, []
 
     logger.info(
         "Variant grounding: %d parent matches (%d non-parent matches kept as-is)",
@@ -461,24 +529,23 @@ def _run_variant_grounding(
     )
 
     variant_matches: list[RiskMatch] = []
+    outcomes: dict[str, _ParentOutcome] = {}
 
     def _variant_task(pm, records):
         return _ground_variants_one(
             pm, chunks, variant_map, client, config.model, records, chunk_contexts, chunk_context_indices
         )
 
-    for parent_match, grounded in parallel_map_with_calls(
+    for parent_match, grounded, attempted in parallel_map_with_calls(
         parent_matches,
         _variant_task,
         max_workers=max_workers,
         call_collector=call_collector,
         counts=_counts_variant,
     ):
+        outcomes.setdefault(parent_match.risk_id, _ParentOutcome()).record(grounded, attempted)
         for vid, (evidence, confidence) in grounded.items():
-            vinfo = next(
-                (v for v in variant_map[parent_match.risk_id] if v["risk_id"] == vid),
-                None,
-            )
+            vinfo = _variant_info(variant_map[parent_match.risk_id], vid)
             if not vinfo:
                 continue
             stub = _variant_stub(vid, vinfo, parent_match)
@@ -494,7 +561,8 @@ def _run_variant_grounding(
                 ).model_copy(update={"scores_inherited_from": parent_match.risk_id})
             )
 
-    return non_parent_matches + variant_matches
+    removed = _removed_group_records(outcomes, variant_map, stage)
+    return non_parent_matches + variant_matches, removed
 
 
 def _judge_contexts(chunks, retrieval, chunk_contexts, judge_tasks):
@@ -737,6 +805,11 @@ def _expand_siblings(risks, merged, chunk_results, chunks, stats, dropped_ids: s
     return expanded, groups, risk_lookup
 
 
+def _record_reentry_grounded(stats: dict, dropped_ids: set[str], expansion_matches: list[RiskMatch]) -> None:
+    if dropped_ids:
+        stats["prefilter_reentered_grounded"] = len({m.risk_id for m in expansion_matches} & dropped_ids)
+
+
 def _run_expansion(
     risks,
     merged,
@@ -753,19 +826,16 @@ def _run_expansion(
     chunk_contexts=None,
     prefilter_drops: list[FilteredCandidate] | None = None,
     chunk_context_indices=None,
-) -> tuple[list[RiskMatch], dict]:
+) -> tuple[list[RiskMatch], dict, list[RemovedVariantGroup]]:
     stats = {"expanded_candidates": 0, "expanded_grounded": 0, "expansion_groups": 0}
-    dropped_ids, parent_members = (
-        _prefilter_dropped_catalog(prefilter_drops, variant_map) if prefilter_drops else (set(), {})
-    )
+    dropped_ids, parent_members = _prefilter_dropped_catalog(prefilter_drops or (), variant_map)
     expanded, groups, risk_lookup = _expand_siblings(
         risks, merged, chunk_results, chunks, stats, dropped_ids=dropped_ids or None
     )
     _record_reentry_parents(stats, parent_members, expanded)
     if not expanded:
-        if dropped_ids:
-            stats["prefilter_reentered_grounded"] = 0
-        return merged, stats
+        _record_reentry_grounded(stats, dropped_ids, [])
+        return merged, stats, []
 
     logger.info(
         "Expansion: %d sibling candidates in %d groups (%d passes)",
@@ -777,11 +847,11 @@ def _run_expansion(
     expansion_matches, stats["expanded_grounded"] = _ground_expansion_groups(
         groups, chunks, documents, index, client, config, max_workers, call_collector, expansion_passes, risk_lookup
     )
-    if dropped_ids:
-        stats["prefilter_reentered_grounded"] = len({m.risk_id for m in expansion_matches} & dropped_ids)
+    _record_reentry_grounded(stats, dropped_ids, expansion_matches)
 
+    removed: list[RemovedVariantGroup] = []
     if expansion_matches and variant_map:
-        expansion_matches = _run_variant_grounding(
+        expansion_matches, removed = _run_variant_grounding(
             expansion_matches,
             chunks,
             variant_map,
@@ -791,12 +861,13 @@ def _run_expansion(
             chunk_contexts=chunk_contexts,
             chunk_context_indices=chunk_context_indices,
             max_workers=max_workers,
+            stage="expansion",
         )
 
     if expansion_matches:
         merged = merge_matches(merged + expansion_matches)
 
-    return merged, stats
+    return merged, stats, removed
 
 
 _CAUSAL_FIELDS = ("threat", "threat_source", "vulnerability", "consequence", "impact")
@@ -1117,7 +1188,7 @@ def _build_result_metadata(
 _EMPTY_EXPANSION_STATS = {"expanded_candidates": 0, "expanded_grounded": 0, "expansion_groups": 0}
 
 
-def _run_variant_grounding_stage(all_matches, ctx: _RunContext):
+def _run_variant_grounding_stage(all_matches, ctx: _RunContext) -> tuple[list[RiskMatch], list[RemovedVariantGroup]]:
     """Variant-ground grounded matches when variants and a client are present."""
     if ctx.index.variant_map and ctx.plan.grounding and ctx.client is not None:
         with timed(ctx.timing, "variant_grounding_ms"):
@@ -1131,15 +1202,18 @@ def _run_variant_grounding_stage(all_matches, ctx: _RunContext):
                 chunk_contexts=ctx.chunk_contexts,
                 chunk_context_indices=ctx.chunk_context_indices,
                 max_workers=ctx.config.max_concurrent,
+                stage="grounding",
             )
-    return all_matches
+    return all_matches, []
 
 
-def _run_expansion_stage(merged, risks, chunk_results, ctx: _RunContext, prefilter_drops=None) -> tuple[list, dict]:
+def _run_expansion_stage(
+    merged, risks, chunk_results, ctx: _RunContext, prefilter_drops=None
+) -> tuple[list, dict, list[RemovedVariantGroup]]:
     """Expand to sibling risks and ground them; grounded runs only."""
     if ctx.plan.expansion and ctx.client is not None:
         with timed(ctx.timing, "expansion_ms"):
-            merged, expansion_stats = _run_expansion(
+            merged, expansion_stats, removed = _run_expansion(
                 risks,
                 merged,
                 chunk_results,
@@ -1156,8 +1230,8 @@ def _run_expansion_stage(merged, risks, chunk_results, ctx: _RunContext, prefilt
                 prefilter_drops=prefilter_drops,
                 chunk_context_indices=ctx.chunk_context_indices,
             )
-            return merged, expansion_stats
-    return merged, _EMPTY_EXPANSION_STATS.copy()
+            return merged, expansion_stats, removed
+    return merged, _EMPTY_EXPANSION_STATS.copy(), []
 
 
 def _run_causal_synthesis_stage(merged, ctx: _RunContext) -> list[RiskMatch]:
@@ -1213,6 +1287,9 @@ def _parse_and_chunk(documents, ocr, retrieval, timing) -> tuple | None:
 def _resolve_and_verify_plan(
     retrieval: RetrievalConfig, prefilter: GroundingPrefilter | None, plan: RunPlan | None
 ) -> RunPlan:
+    if prefilter is not None and retrieval.no_grounding:
+        raise ValueError("prefilter requires grounding; it filters what grounding sees, so --no-grounding refuses it")
+    validate_rrf_min_score(retrieval.rrf_min_score)
     derived = resolve_plan(retrieval, prefilter=prefilter is not None, explicit=frozenset())
     if plan is None:
         return derived
@@ -1223,6 +1300,72 @@ def _resolve_and_verify_plan(
             "pass the settings the plan was resolved from, or omit the plan and let the run resolve it"
         )
     return plan
+
+
+def _prepare_extraction_inputs(
+    documents: list[Path],
+    ocr: bool,
+    risks: list,
+    retrieval: RetrievalConfig,
+    timing: dict[str, float],
+):
+    prepared = _parse_and_chunk(documents, ocr, retrieval, timing)
+    if prepared is None:
+        return None
+    parsed, chunks, chunk_contexts, chunk_context_indices = prepared
+    filtered_risks = _filter_agentic_risks(risks, parsed)
+    with timed(timing, "index_ms"):
+        if not filtered_risks:
+            logger.error("No risks loaded from Nexus")
+            return None
+        index = _build_risk_index(filtered_risks, retrieval)
+    return chunks, chunk_contexts, chunk_context_indices, filtered_risks, index
+
+
+def _run_retrieval_and_judge(ctx: _RunContext) -> tuple[list[ChunkResult], list, set[int]]:
+    fallback_chunk_indices: set[int] = set()
+    query_results: list = []
+    if ctx.plan.candidate_source == "query_gen":
+        query_results, fallback_chunk_indices = _run_query_gen(
+            ctx.chunks, ctx.client, ctx.config, ctx.call_collector, ctx.config.max_concurrent, ctx.timing
+        )
+
+    chunk_results = _run_retrieval(ctx, query_results, fallback_chunk_indices)
+    logger.info(
+        "Retrieval complete: %d chunks, %d accepted candidates",
+        len(ctx.chunks),
+        sum(len(cr.accepted) for cr in chunk_results if cr is not None),
+    )
+
+    if ctx.index.variant_map and not ctx.plan.grounding:
+        chunk_results = _expand_chunk_variants(chunk_results, ctx.index)
+
+    with timed(ctx.timing, "judge_ms"):
+        chunk_results = _run_judge(
+            chunk_results,
+            ctx.chunks,
+            ctx.client,
+            ctx.config,
+            ctx.retrieval,
+            ctx.call_collector,
+            ctx.plan,
+            chunk_contexts=ctx.chunk_contexts,
+        )
+    return chunk_results, query_results, fallback_chunk_indices
+
+
+def _run_prefilter_if_active(
+    chunk_results: list[ChunkResult],
+    ctx: _RunContext,
+    prefilter: GroundingPrefilter | None,
+) -> tuple[list[ChunkResult], list[FilteredCandidate], list[DecisionCallRecord] | None, int | None]:
+    if not (ctx.plan.prefilter and prefilter is not None):
+        return chunk_results, [], None, None
+    with timed(ctx.timing, "prefilter_ms"):
+        grounding_inputs, prefilter_drops, decision_calls = run_prefilter_stage(
+            chunk_results, ctx.chunk_contexts, prefilter, ctx.index, ctx.retrieval, ctx.chunks
+        )
+    return grounding_inputs, prefilter_drops, decision_calls, len(prefilter_drops)
 
 
 def run_extraction(
@@ -1237,24 +1380,13 @@ def run_extraction(
     plan: RunPlan | None = None,
 ) -> ExtractionResult:
     retrieval = retrieval or RetrievalConfig()
-    if prefilter is not None and retrieval.no_grounding:
-        raise ValueError("prefilter requires grounding; it filters what grounding sees, so --no-grounding refuses it")
-    validate_rrf_min_score(retrieval.rrf_min_score)
     plan = _resolve_and_verify_plan(retrieval, prefilter, plan)
     timing: dict[str, float] = {}
 
-    prepared = _parse_and_chunk(documents, ocr, retrieval, timing)
-    if prepared is None:
+    inputs = _prepare_extraction_inputs(documents, ocr, risks, retrieval, timing)
+    if inputs is None:
         return _empty_result(documents, _empty_result_metadata(retrieval, prefilter, plan))
-    parsed, chunks, chunk_contexts, chunk_context_indices = prepared
-
-    risks = _filter_agentic_risks(risks, parsed)
-
-    with timed(timing, "index_ms"):
-        if not risks:
-            logger.error("No risks loaded from Nexus")
-            return _empty_result(documents, _empty_result_metadata(retrieval, prefilter, plan))
-        index = _build_risk_index(risks, retrieval)
+    chunks, chunk_contexts, chunk_context_indices, risks, index = inputs
 
     call_collector: list[LLMCallRecord] = []
     ctx = _RunContext(
@@ -1270,52 +1402,15 @@ def run_extraction(
         call_collector=call_collector,
         timing=timing,
     )
-    fallback_chunk_indices: set[int] = set()
-    query_results: list = []
-
-    if plan.candidate_source == "query_gen":
-        query_results, fallback_chunk_indices = _run_query_gen(
-            chunks, client, config, call_collector, config.max_concurrent, timing
-        )
-
-    chunk_results = _run_retrieval(ctx, query_results, fallback_chunk_indices)
-    logger.info(
-        "Retrieval complete: %d chunks, %d accepted candidates",
-        len(chunks),
-        sum(len(cr.accepted) for cr in chunk_results if cr is not None),
+    chunk_results, query_results, fallback_chunk_indices = _run_retrieval_and_judge(ctx)
+    grounding_inputs, prefilter_drops, decision_calls, prefilter_dropped = _run_prefilter_if_active(
+        chunk_results, ctx, prefilter
     )
-
-    if index.variant_map and not plan.grounding:
-        chunk_results = _expand_chunk_variants(chunk_results, index)
-
-    with timed(timing, "judge_ms"):
-        chunk_results = _run_judge(
-            chunk_results,
-            chunks,
-            client,
-            config,
-            retrieval,
-            call_collector,
-            plan,
-            chunk_contexts=chunk_contexts,
-        )
-
-    prefilter_active = plan.prefilter and prefilter is not None
-    prefilter_drops: list[FilteredCandidate] = []
-    decision_calls: list[DecisionCallRecord] | None = None
-    if prefilter_active:
-        assert prefilter is not None
-        with timed(timing, "prefilter_ms"):
-            grounding_inputs, prefilter_drops, decision_calls = run_prefilter_stage(
-                chunk_results, chunk_contexts, prefilter, index, retrieval, chunks
-            )
-    else:
-        grounding_inputs = chunk_results
 
     all_matches, all_filtered, grounding_filtered = _run_matches_stage(grounding_inputs, ctx)
     all_filtered = prefilter_drops + all_filtered
 
-    all_matches = _run_variant_grounding_stage(all_matches, ctx)
+    all_matches, removed_variant_groups = _run_variant_grounding_stage(all_matches, ctx)
 
     chunk_risk_ids = _build_chunk_risk_map(chunk_results, all_matches, plan)
     chunk_summaries = _build_chunk_summaries(chunk_results, chunks, chunk_risk_ids)
@@ -1323,11 +1418,20 @@ def run_extraction(
     with timed(timing, "merge_ms"):
         merged = merge_matches(all_matches)
 
-    merged, expansion_stats = _run_expansion_stage(
+    merged, expansion_stats, expansion_removed = _run_expansion_stage(
         merged, risks, chunk_results, ctx, prefilter_drops=prefilter_drops or None
     )
+    removed_variant_groups.extend(expansion_removed)
+    removed_variant_groups = _reconcile_removed_groups(removed_variant_groups, merged, index.variant_map)
+    removed_variant_groups.sort(key=lambda r: (r.parent_id, r.stage))
 
     merged = _run_causal_synthesis_stage(merged, ctx)
+
+    _assert_no_synthetic_parents(
+        merged,
+        index.variant_map,
+        check=bool(index.variant_map and plan.grounding and client is not None),
+    )
 
     total_stats = _build_retrieval_stats(
         chunk_results,
@@ -1335,7 +1439,7 @@ def run_extraction(
         timing,
         grounding_filtered,
         plan,
-        prefilter_dropped=len(prefilter_drops) if prefilter_active else None,
+        prefilter_dropped=prefilter_dropped,
     )
 
     return ExtractionResult(
@@ -1349,6 +1453,7 @@ def run_extraction(
         llm_calls=call_collector,
         grounding_filtered_candidates=all_filtered,
         decision_calls=decision_calls,
+        removed_variant_groups=removed_variant_groups,
     )
 
 

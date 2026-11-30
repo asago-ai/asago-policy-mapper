@@ -253,7 +253,8 @@ def test_variant_grounding_inherits_parent_score_semantics(
         lambda **kw: {"P---v1": ([EvidenceSpan(text="q", document="doc.md", chunk_index=0)], "high")},
     )
     cfg = LLMConfig(base_url="http://localhost:8000/v1", model="m", api_key="none", max_concurrent=1)
-    out = pipeline._run_variant_grounding([parent], chunks, variant_map, None, cfg, [])
+    out, removed = pipeline._run_variant_grounding([parent], chunks, variant_map, None, cfg, [], stage="grounding")
+    assert removed == []
     assert len(out) == 1
     v = out[0]
     assert v.scores_inherited_from == "P"
