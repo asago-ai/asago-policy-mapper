@@ -76,7 +76,18 @@ class JevPrefilterProfile(_HttpProfileBase):
     api_key_env: NonEmptyStrictStr = "POLICY_MAPPER_JEV_API_KEY"
 
 
-PrefilterProfile = Annotated[HttpPrefilterProfile | JevPrefilterProfile, Field(discriminator="provider")]
+class LayaPrefilterProfile(_ProfileBase):
+    """Validated YAML profile for the local in-process Laya prefilter provider."""
+
+    provider: Literal["laya"] = "laya"
+    model: NonEmptyStrictStr = "aac6fef/laya-multilingual-mlx"
+    max_batch: Annotated[int, Strict(), Field(ge=1)] = 16
+
+
+PrefilterProfile = Annotated[
+    HttpPrefilterProfile | JevPrefilterProfile | LayaPrefilterProfile,
+    Field(discriminator="provider"),
+]
 _PROFILE_ADAPTER: TypeAdapter[PrefilterProfile] = TypeAdapter(PrefilterProfile)
 
 
@@ -103,6 +114,11 @@ def build_prefilter_assessor(
     transport=None,
 ) -> Assessor:
     """Construct the probability ``Assessor`` for a validated profile, resolving its API key."""
+    if isinstance(profile, LayaPrefilterProfile):
+        from asago_policy_mapper.assessors.laya import LayaModelConfig, LayaProbabilityAssessor
+
+        return LayaProbabilityAssessor(LayaModelConfig(model=profile.model, max_batch=profile.max_batch))
+
     from asago_policy_mapper.assessors._common import is_local_host
     from asago_policy_mapper.assessors.http_probability import HttpProbabilityAssessor, ProbabilityEndpoint
 

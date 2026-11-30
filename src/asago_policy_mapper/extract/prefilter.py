@@ -82,26 +82,34 @@ def _prefilter_cases(cr: ChunkResult, index) -> list[DecisionCase]:
     ]
 
 
-def _prefilter_request(
+def _prefilter_requests(
     context: str,
     cases: list[DecisionCase],
     assessment: AnswerBatch,
     assessor: Assessor,
     question: Question,
-) -> tuple[dict | list, bool]:
-    """Return ``(request_body, synthesized)`` for one prefilter call record."""
+) -> list[Any]:
+    """Return the recorded request bodies (one per batch), or a synthesized preview list."""
     exchange = assessment.exchange
     if isinstance(exchange, dict) and isinstance(exchange.get("requests"), list):
-        return copy.deepcopy(exchange["requests"]), False
+        return copy.deepcopy(exchange["requests"])
     if isinstance(assessor, RequestPreviewer):
-        return dict(assessor.preview_request(question, context, cases)), True
-    return (
-        {
+        body = dict(assessor.preview_request(question, context, cases))
+    else:
+        body = {
             "context": context,
             "items": [{"id": c.risk_id, "text": f"{c.name}: {c.description}"} for c in cases],
-        },
-        True,
-    )
+        }
+    body["synthesized"] = True
+    return [body]
+
+
+def _prefilter_responses(assessment: AnswerBatch) -> list[Any] | None:
+    """Return deep-copied batch response readouts when present and non-empty, else None."""
+    exchange = assessment.exchange
+    if isinstance(exchange, dict) and isinstance(exchange.get("responses"), list) and exchange["responses"]:
+        return list(copy.deepcopy(exchange["responses"]))
+    return None
 
 
 def _prefilter_decision_log(
@@ -185,7 +193,6 @@ def _partition_prefilter_candidates(
     decisions: list[Decision],
     assessment: AnswerBatch,
     index,
-    retrieval,
 ) -> tuple[ChunkResult, list[FilteredCandidate]]:
     decision_by_id = {d.risk_id: d for d in decisions}
     keep_ids = _keep_ids_for_chunk({c.risk_id for c in cr.accepted}, decisions)
@@ -220,17 +227,17 @@ def _prefilter_one_chunk(
     cases = _prefilter_cases(cr, index)
     assessment = _assess_or_fail_open(prefilter, context, cases, cr.chunk_index)
     decisions = prefilter.rule.decide(cases, assessment)
-    request_body, synthesized = _prefilter_request(
+    request_bodies = _prefilter_requests(
         context, cases, assessment, prefilter.assessor, GROUNDING_LIKELIHOOD_QUESTION_V1
     )
     call_record = DecisionCallRecord(
         stage="prefilter",
         chunk_index=cr.chunk_index,
-        request=request_body,
-        synthesized=synthesized,
+        requests=request_bodies,
+        responses=_prefilter_responses(assessment),
         decision=_prefilter_decision_log(decisions, assessment, prefilter.rule, prefilter.assessor.meta.assessor_id),
     )
-    filtered_copy, drops = _partition_prefilter_candidates(cr, decisions, assessment, index, retrieval)
+    filtered_copy, drops = _partition_prefilter_candidates(cr, decisions, assessment, index)
     return filtered_copy, drops, call_record
 
 
