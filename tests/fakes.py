@@ -397,6 +397,7 @@ def make_fake_ground(
         *,
         records=None,
         max_batch_size: int = 0,
+        source_windows=None,
     ) -> dict[str, tuple[list[EvidenceSpan], str]]:
         if seen_ids is not None:
             seen_ids.append([c.risk_id for c in candidates])

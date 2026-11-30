@@ -113,6 +113,23 @@ def _join_context(chunks: list[Chunk], ordered: list[int]) -> str:
     return "\n\n".join(parts)
 
 
+def build_chunk_context_indices(
+    chunks: list[Chunk],
+    max_context_tokens: int = 1024,
+    only: set[int] | None = None,
+) -> list[list[int]]:
+    """Return, per chunk, the ordered chunk indices included in its enriched context."""
+    indices: list[list[int]] = []
+    for i, chunk in enumerate(chunks):
+        if only is not None and i not in only:
+            indices.append([])
+            continue
+        budget = max_context_tokens - len(chunk.text.split())
+        before_indices, after_indices, _ = _expand_neighbor_indices(chunks, i, budget)
+        indices.append(before_indices + [i] + after_indices)
+    return indices
+
+
 def build_chunk_contexts(
     chunks: list[Chunk],
     max_context_tokens: int = 1024,
@@ -123,19 +140,7 @@ def build_chunk_contexts(
     ``only`` builds contexts for those chunk indexes alone (the others get
     empty strings); neighbors still resolve against the full chunk list.
     """
-    contexts: list[str] = []
-    for i, chunk in enumerate(chunks):
-        if only is not None and i not in only:
-            contexts.append("")
-            continue
-        core_tokens = len(chunk.text.split())
-        budget = max_context_tokens - core_tokens
-
-        before_indices, after_indices, _ = _expand_neighbor_indices(chunks, i, budget)
-        ordered = before_indices + [i] + after_indices
-        contexts.append(_join_context(chunks, ordered))
-
-    return contexts
+    return [_join_context(chunks, ordered) for ordered in build_chunk_context_indices(chunks, max_context_tokens, only)]
 
 
 def build_padded_text(

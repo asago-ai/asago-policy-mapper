@@ -53,6 +53,7 @@ from asago_policy_mapper.extract.retrieve import (
     _counts_judge,
     _stage_context,
     _stage_context_value,
+    build_chunk_context_indices,
     build_chunk_contexts,
     determine_accepted_by,
     judge_borderline,
@@ -138,6 +139,19 @@ def _judge_one(
     return i, judged
 
 
+def _context_source_windows(
+    context_text: str,
+    context_source_windows: list[tuple[int, str]] | None,
+    chunk_index: int,
+    chunk,
+) -> list[tuple[int, str]] | None:
+    if context_source_windows is not None:
+        return context_source_windows
+    if not context_text:
+        return [(chunk_index, chunk.text)]
+    return None
+
+
 def _ground_one(
     cr,
     chunks,
@@ -147,9 +161,11 @@ def _ground_one(
     passes=1,
     max_batch_size=0,
     context_text="",
+    context_source_windows=None,
 ):
     chunk = chunks[cr.chunk_index]
     text = _stage_context_value(context_text, chunk)
+    source_windows = _context_source_windows(context_text, context_source_windows, cr.chunk_index, chunk)
     merged: dict[str, tuple[list, str]] = {}
     for pass_num in range(1, passes + 1):
         grounded = ground_and_extract_evidence(
@@ -163,6 +179,7 @@ def _ground_one(
             section=chunk.section,
             records=records,
             max_batch_size=max_batch_size,
+            source_windows=source_windows,
         )
         logger.info(
             "Grounding chunk %d/%d pass %d/%d: %d risks grounded",
@@ -237,6 +254,13 @@ def _collect_ungrounded(chunk_results, index, retrieval):
     return matches
 
 
+def _resolve_source_windows(chunk_context_indices, chunk_index: int, chunks) -> list[tuple[int, str]] | None:
+    """Resolve ``(chunk_index, text)`` verification windows for ``chunk_index``, or None."""
+    if chunk_context_indices is None or chunk_index >= len(chunk_context_indices):
+        return None
+    return [(i, chunks[i].text) for i in chunk_context_indices[chunk_index] if i < len(chunks)]
+
+
 def _run_grounding(
     chunk_results,
     chunks,
@@ -248,12 +272,16 @@ def _run_grounding(
     grounding_passes=1,
     grounding_batch_size=0,
     chunk_contexts=None,
+    chunk_context_indices=None,
 ):
     all_matches = []
     all_filtered = []
     total_candidates = 0
     total_grounded = 0
     max_workers = config.max_concurrent
+
+    def _source_windows(chunk_index: int):
+        return _resolve_source_windows(chunk_context_indices, chunk_index, chunks)
 
     ground_tasks = [cr for cr in chunk_results if cr.accepted]
     for cr in ground_tasks:
@@ -277,6 +305,7 @@ def _run_grounding(
             grounding_passes,
             grounding_batch_size,
             _stage_context(chunk_contexts, cr.chunk_index, chunks),
+            _source_windows(cr.chunk_index),
         )
 
     for cr, grounded in parallel_map_with_calls(
@@ -328,6 +357,14 @@ def _variant_evidence_key(e: EvidenceSpan) -> tuple:
     return (-e.cross_encoder_score, e.chunk_index, e.text, _tiebreak_key(e))
 
 
+def _variant_context_span(evidence: list[EvidenceSpan]) -> EvidenceSpan | None:
+    """Pick the best attributed evidence span (chunk_index not None) to ground variants against."""
+    attributed = [e for e in evidence if e.chunk_index is not None]
+    if not attributed:
+        return None
+    return min(attributed, key=_variant_evidence_key)
+
+
 def _ground_variants_one(
     parent_match,
     chunks,
@@ -336,6 +373,7 @@ def _ground_variants_one(
     model,
     records,
     chunk_contexts=None,
+    chunk_context_indices=None,
 ):
     """Run variant-selective grounding for a single parent-level match."""
     parent_id = parent_match.risk_id
@@ -347,13 +385,14 @@ def _ground_variants_one(
     if not evidence:
         return parent_match, {}
 
-    best_ev = min(evidence, key=_variant_evidence_key)
-    ci = best_ev.chunk_index
-    text = chunk_contexts[ci] if chunk_contexts and ci < len(chunk_contexts) else chunks[ci].text
-    chunk = chunks[ci]
+    best_ev = _variant_context_span(evidence)
+    if best_ev is None or best_ev.chunk_index is None:
+        return parent_match, {}
 
+    ci = best_ev.chunk_index
+    chunk = chunks[ci]
     grounded = ground_variants(
-        chunk_text=text,
+        chunk_text=_stage_context(chunk_contexts, ci, chunks),
         parent_id=parent_id,
         parent_name=parent_match.risk_name,
         parent_description=parent_match.risk_description,
@@ -362,9 +401,10 @@ def _ground_variants_one(
         model=model,
         document=best_ev.document,
         chunk_index=ci,
-        page=chunk.page if hasattr(chunk, "page") else None,
-        section=chunk.section if hasattr(chunk, "section") else None,
+        page=getattr(chunk, "page", None),
+        section=getattr(chunk, "section", None),
         records=records,
+        source_windows=_resolve_source_windows(chunk_context_indices, ci, chunks),
     )
     return parent_match, grounded
 
@@ -399,6 +439,7 @@ def _run_variant_grounding(
     config,
     call_collector,
     chunk_contexts=None,
+    chunk_context_indices=None,
     max_workers=4,
 ):
     parent_matches = []
@@ -421,7 +462,9 @@ def _run_variant_grounding(
     variant_matches: list[RiskMatch] = []
 
     def _variant_task(pm, records):
-        return _ground_variants_one(pm, chunks, variant_map, client, config.model, records, chunk_contexts)
+        return _ground_variants_one(
+            pm, chunks, variant_map, client, config.model, records, chunk_contexts, chunk_context_indices
+        )
 
     for parent_match, grounded in parallel_map_with_calls(
         parent_matches,
@@ -542,6 +585,8 @@ def _build_chunk_risk_map(chunk_results, all_matches, plan: RunPlan):
     else:
         for m in all_matches:
             for ev in m.evidence:
+                if ev.chunk_index is None:
+                    continue
                 chunk_risk_ids.setdefault(ev.chunk_index, []).append(m.risk_id)
     return chunk_risk_ids
 
@@ -559,6 +604,8 @@ def _build_found_risk_chunks(merged, chunk_results) -> dict[str, set[int]]:
             found_risk_chunks.setdefault(cid, set()).add(cr.chunk_index)
     for m in merged:
         for ev in m.evidence:
+            if ev.chunk_index is None:
+                continue
             found_risk_chunks.setdefault(m.risk_id, set()).add(ev.chunk_index)
     return found_risk_chunks
 
@@ -704,6 +751,7 @@ def _run_expansion(
     variant_map: dict | None = None,
     chunk_contexts=None,
     prefilter_drops: list[FilteredCandidate] | None = None,
+    chunk_context_indices=None,
 ) -> tuple[list[RiskMatch], dict]:
     stats = {"expanded_candidates": 0, "expanded_grounded": 0, "expansion_groups": 0}
     dropped_ids, parent_members = (
@@ -740,6 +788,7 @@ def _run_expansion(
             config,
             call_collector,
             chunk_contexts=chunk_contexts,
+            chunk_context_indices=chunk_context_indices,
             max_workers=max_workers,
         )
 
@@ -881,6 +930,7 @@ class _RunContext:
 
     chunks: list
     chunk_contexts: list[str]
+    chunk_context_indices: list[list[int]]
     documents: list[Path]
     index: RiskIndex
     client: Any
@@ -980,6 +1030,7 @@ def _run_matches_stage(chunk_results, ctx: _RunContext) -> tuple[list[RiskMatch]
                 grounding_passes=ctx.retrieval.grounding_passes,
                 grounding_batch_size=ctx.retrieval.grounding_batch_size,
                 chunk_contexts=ctx.chunk_contexts,
+                chunk_context_indices=ctx.chunk_context_indices,
             )
     return all_matches, all_filtered, grounding_filtered
 
@@ -1067,6 +1118,7 @@ def _run_variant_grounding_stage(all_matches, ctx: _RunContext):
                 ctx.config,
                 ctx.call_collector,
                 chunk_contexts=ctx.chunk_contexts,
+                chunk_context_indices=ctx.chunk_context_indices,
                 max_workers=ctx.config.max_concurrent,
             )
     return all_matches
@@ -1091,6 +1143,7 @@ def _run_expansion_stage(merged, risks, chunk_results, ctx: _RunContext, prefilt
                 variant_map=ctx.index.variant_map if ctx.index.variant_map else None,
                 chunk_contexts=ctx.chunk_contexts,
                 prefilter_drops=prefilter_drops,
+                chunk_context_indices=ctx.chunk_context_indices,
             )
             return merged, expansion_stats
     return merged, _EMPTY_EXPANSION_STATS.copy()
@@ -1124,7 +1177,7 @@ def _expand_chunk_variants(chunk_results, index) -> list[ChunkResult]:
 
 
 def _parse_and_chunk(documents, ocr, retrieval, timing) -> tuple | None:
-    """Parse documents and chunk them; returns (parsed, chunks, contexts) or None."""
+    """Parse documents and chunk them; returns (parsed, chunks, contexts, context_indices) or None."""
     with timed(timing, "parse_ms"):
         parsed = [parse_document(doc, ocr=ocr) for doc in documents]
         parsed = [p for p in parsed if p.content.strip()]
@@ -1137,8 +1190,9 @@ def _parse_and_chunk(documents, ocr, retrieval, timing) -> tuple | None:
         if not chunks:
             return None
         chunk_contexts = build_chunk_contexts(chunks)
+        chunk_context_indices = build_chunk_context_indices(chunks)
     logger.info("Chunked %d document(s) into %d chunks", len(parsed), len(chunks))
-    return parsed, chunks, chunk_contexts
+    return parsed, chunks, chunk_contexts, chunk_context_indices
 
 
 def _resolve_and_verify_plan(
@@ -1177,7 +1231,7 @@ def run_extraction(
     prepared = _parse_and_chunk(documents, ocr, retrieval, timing)
     if prepared is None:
         return _empty_result(documents, _empty_result_metadata(retrieval, prefilter, plan))
-    parsed, chunks, chunk_contexts = prepared
+    parsed, chunks, chunk_contexts, chunk_context_indices = prepared
 
     risks = _filter_agentic_risks(risks, parsed)
 
@@ -1191,6 +1245,7 @@ def run_extraction(
     ctx = _RunContext(
         chunks=chunks,
         chunk_contexts=chunk_contexts,
+        chunk_context_indices=chunk_context_indices,
         documents=documents,
         index=index,
         client=client,
