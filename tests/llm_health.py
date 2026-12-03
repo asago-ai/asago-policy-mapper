@@ -35,7 +35,7 @@ def probe_llm(base_url: str, model: str) -> None:
 
         client = _StructuredClient(probe, mode=StructuredOutputMode.JSON_SCHEMA)
         try:
-            result = client.chat.completions.create(
+            result = client.complete(
                 model=model,
                 response_model=ProbeAnswer,
                 messages=[{"role": "user", "content": "Reply with a short answer to say that you are ready."}],

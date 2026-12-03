@@ -205,7 +205,7 @@ class SimpleAnswer(SlimModel):
 def test_structured_output(llm_client, llm_config):
     """Structured client + model produce valid structured output."""
     client, _ = llm_client
-    result = client.chat.completions.create(
+    result = client.complete(
         model=llm_config.model,
         response_model=SimpleAnswer,
         messages=[{"role": "user", "content": "What color is the sky on a clear day? Answer briefly."}],
@@ -225,7 +225,7 @@ class ConstrainedAnswer(SlimModel):
 def test_retry_on_validation(llm_client, llm_config):
     """The client retries until the model produces a valid Literal value."""
     client, _ = llm_client
-    result = client.chat.completions.create(
+    result = client.complete(
         model=llm_config.model,
         response_model=ConstrainedAnswer,
         messages=[
@@ -260,7 +260,7 @@ def test_judge_borderline_real_llm(llm_client, llm_config):
         chunk_text=CHUNK_TEXT,
         client=client,
         model=llm_config.model,
-        call_collector=call_collector,
+        records=call_collector,
     )
 
     assert isinstance(accepted, list)
@@ -290,7 +290,7 @@ def test_grounding_real_llm(llm_client, llm_config):
         model=llm_config.model,
         document="policy.md",
         chunk_index=0,
-        call_collector=call_collector,
+        records=call_collector,
     )
 
     assert isinstance(result, dict)
@@ -333,7 +333,7 @@ def test_query_generation_real_llm(llm_client, llm_config):
         groups=groups,
         client=client,
         model=llm_config.model,
-        call_collector=call_collector,
+        records=call_collector,
         max_workers=1,
     )
 
@@ -376,7 +376,7 @@ def test_causal_synthesis_real_llm(llm_client, llm_config):
         chunk_texts={0: CHUNK_TEXT},
         client=client,
         model=llm_config.model,
-        call_collector=call_collector,
+        records=call_collector,
     )
 
     assert len(call_collector) >= 1

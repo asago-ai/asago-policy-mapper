@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import json
 import logging
 import os
@@ -6,7 +7,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar, overload
 
 import openai
 from openai import OpenAI
@@ -158,6 +159,19 @@ class LLMConfig:
             self.max_tokens = self.max_context - _SAFETY_MARGIN - _SCHEMA_OVERHEAD_TOKENS
 
 
+# The pipeline stages a call site can mark its calls with. for_stage rejects
+# names outside this tuple, so a typo or an unregistered stage fails loudly
+# instead of silently splitting token usage into a wrong bucket.
+STAGES = (
+    "query_gen",
+    "judge",
+    "grounding",
+    "variant_grounding",
+    "expansion_grounding",
+    "causal_synthesis",
+)
+
+
 @dataclass
 class TokenTracker:
     prompt_tokens: int = 0
@@ -168,8 +182,6 @@ class TokenTracker:
     incidents: list[dict] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _warned_no_usage: bool = field(default=False, repr=False)
-    _current_stage: str | None = field(default=None, repr=False)
-    _thread_local: threading.local = field(default_factory=threading.local, repr=False)
 
     @staticmethod
     def _usage_values(usage) -> tuple[int, int, int]:
@@ -197,16 +209,17 @@ class TokenTracker:
                 s["total_tokens"] += tt
                 s["calls"] += 1
 
-    def set_stage(self, stage: str | None) -> None:
-        with self._lock:
-            self._current_stage = stage
-
-    def record_incident(self, kind: str, detail: str) -> None:
+    def record_incident(
+        self,
+        kind: str,
+        detail: str,
+        stage: str | None = None,
+        messages: list | None = None,
+    ) -> None:
         with self._lock:
             incident: dict = {"kind": kind, "detail": detail}
-            if self._current_stage:
-                incident["stage"] = self._current_stage
-            messages = getattr(self._thread_local, "current_messages", None)
+            if stage:
+                incident["stage"] = stage
             if messages:
                 incident["messages"] = copy.deepcopy(messages)
             self.incidents.append(incident)
@@ -282,12 +295,12 @@ def create_client(
     if mode is None:
         env = os.environ.get("POLICY_MAPPER_STRUCTURED_OUTPUT_MODE")
         mode = StructuredOutputMode(env) if env else StructuredOutputMode.JSON_SCHEMA
-    client = _StructuredClient(
+    return _StructuredClient(
         OpenAI(base_url=config.base_url, api_key=config.api_key),
         mode=mode,
+        tracker=tracker if tracker is not None else TokenTracker(),
+        config=config,
     )
-    _wrap_with_tracking(client, tracker if tracker is not None else TokenTracker(), config)
-    return client
 
 
 _CONTEXT_LENGTH_RE = re.compile(
@@ -339,9 +352,7 @@ def _truncate_messages(messages: list[dict[str, str]]) -> list[dict[str, str]] |
 
 def _get_output_token_budget(kwargs: dict, config: LLMConfig) -> int:
     """Read an explicit output budget, accepting either wire-format parameter."""
-    if config.output_token_parameter in kwargs:
-        return int(kwargs[config.output_token_parameter])
-    for parameter in _OUTPUT_TOKEN_PARAMETERS:
+    for parameter in (config.output_token_parameter, *_OUTPUT_TOKEN_PARAMETERS):
         if parameter in kwargs:
             return int(kwargs[parameter])
     return config.max_tokens
@@ -379,13 +390,19 @@ def _reduce_output_budget_and_retry(
     tracker,
     original_messages,
     new_max: int,
+    stage: str | None = None,
 ) -> None:
     """Reset the messages and lower the output budget for an overflow retry."""
     old_max = _get_output_token_budget(kwargs, config)
     parameter = config.output_token_parameter
     logger.info("Context overflow, reducing %s %d -> %d and retrying", parameter, old_max, new_max)
     if tracker:
-        tracker.record_incident("context_overflow", f"Context overflow, reducing {parameter} {old_max} -> {new_max}")
+        tracker.record_incident(
+            "context_overflow",
+            f"Context overflow, reducing {parameter} {old_max} -> {new_max}",
+            stage=stage,
+            messages=kwargs.get("messages"),
+        )
     kwargs["messages"] = copy.deepcopy(original_messages)
     _set_output_token_budget(kwargs, config, new_max)
     _apply_budget(kwargs, config)
@@ -409,7 +426,9 @@ def _build_validation_retry_messages(current_messages, exc: ValidationRetryExhau
     return retry_messages
 
 
-def _retry_with_validation(do_call, kwargs, config, tracker, original_messages, current_messages, max_retries):
+def _retry_with_validation(
+    do_call, kwargs, config, tracker, original_messages, current_messages, max_retries, stage=None
+):
     for val_attempt in range(max_retries + 1):
         try:
             return do_call(kwargs)
@@ -421,7 +440,7 @@ def _retry_with_validation(do_call, kwargs, config, tracker, original_messages, 
             new_max = _extract_reduced_max_tokens(e)
             if new_max is None or val_attempt >= max_retries:
                 raise
-            _reduce_output_budget_and_retry(kwargs, config, tracker, original_messages, new_max)
+            _reduce_output_budget_and_retry(kwargs, config, tracker, original_messages, new_max, stage=stage)
             continue
         except ValidationRetryExhausted as e:
             if val_attempt < max_retries:
@@ -440,7 +459,12 @@ def _retry_with_validation(do_call, kwargs, config, tracker, original_messages, 
                 _apply_budget(kwargs, config)
                 continue
             if tracker:
-                tracker.record_incident("validation_exhausted", f"Validation retries exhausted: {e}")
+                tracker.record_incident(
+                    "validation_exhausted",
+                    f"Validation retries exhausted: {e}",
+                    stage=stage,
+                    messages=kwargs.get("messages"),
+                )
             raise
     raise RuntimeError("_retry_with_validation exhausted retries without returning a completion")
 
@@ -450,6 +474,7 @@ def _call_with_retry(
     kwargs: dict,
     config: LLMConfig,
     tracker: TokenTracker | None = None,
+    stage: str | None = None,
 ) -> tuple:
     original_messages = copy.deepcopy(kwargs.get("messages", []))
     current_messages = kwargs.get("messages", [])
@@ -466,6 +491,7 @@ def _call_with_retry(
                 original_messages,
                 current_messages,
                 max_validation_retries,
+                stage=stage,
             )
         except _IncompleteOutput as e:
             incomplete = e
@@ -473,7 +499,10 @@ def _call_with_retry(
             if shorter is None:
                 if tracker:
                     tracker.record_incident(
-                        "output_truncated", "Output truncated and prompt cannot be shortened further"
+                        "output_truncated",
+                        "Output truncated and prompt cannot be shortened further",
+                        stage=stage,
+                        messages=kwargs.get("messages"),
                     )
                 raise e.cause
             logger.info(
@@ -483,6 +512,8 @@ def _call_with_retry(
                 tracker.record_incident(
                     "output_truncated",
                     f"Output truncated (attempt {attempt + 1}/{_MAX_TRUNCATION_RETRIES}), retrying with shorter prompt",
+                    stage=stage,
+                    messages=kwargs.get("messages"),
                 )
             current_messages = shorter
             kwargs["messages"] = shorter
@@ -494,18 +525,20 @@ def _call_with_retry(
         tracker.record_incident(
             "output_truncated",
             f"Output truncated after {_MAX_TRUNCATION_RETRIES + 1} attempts with progressively shorter prompts",
+            stage=stage,
+            messages=kwargs.get("messages"),
         )
     assert incomplete is not None
     raise incomplete.cause
 
 
-def _track_completion(tracker: TokenTracker, completion) -> None:
+def _track_completion(tracker: TokenTracker, completion, stage: str | None = None) -> None:
     usage = getattr(completion, "usage", None)
     if usage is None or (getattr(usage, "total_tokens", 0) or 0) == 0:
         if not tracker._warned_no_usage:
             logger.warning("LLM backend returned no token usage — cost tracking unavailable")
             tracker._warned_no_usage = True
-    tracker.add(usage)
+    tracker.add(usage, stage=stage)
 
 
 def _extract_json_span(content: str) -> str:
@@ -530,55 +563,70 @@ def _extract_json_span(content: str) -> str:
     return last_valid if last_valid is not None else content
 
 
-class _Completions:
-    """``chat.completions`` facade over the plain OpenAI SDK."""
+_ResponseT = TypeVar("_ResponseT", bound=BaseModel)
 
-    def __init__(self, client: "_StructuredClient"):
-        self._client = client
 
-    def create(self, **kwargs: Any):
-        """Return the validated response model for a structured completion."""
-        result, _ = self._client.create_with_completion(**kwargs)
+@dataclass(frozen=True)
+class _StructuredClient:
+    """Structured-output chat client over a plain ``OpenAI`` instance."""
+
+    _openai: OpenAI
+    mode: StructuredOutputMode = StructuredOutputMode.JSON
+    tracker: TokenTracker | None = None
+    config: LLMConfig | None = None
+    stage: str | None = None
+
+    def for_stage(self, stage: str) -> "_StructuredClient":
+        """Return a view whose calls attribute tokens and incidents to ``stage``."""
+        if stage not in STAGES:
+            raise ValueError(f"unknown stage {stage!r}: expected one of {', '.join(STAGES)}")
+        return dataclasses.replace(self, stage=stage)
+
+    @overload
+    def complete(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        response_model: type[_ResponseT],
+        stage: str | None = None,
+        **kwargs: Any,
+    ) -> _ResponseT: ...
+
+    @overload
+    def complete(self, *, stage: str | None = None, **kwargs: Any) -> Any: ...
+
+    def complete(self, *, stage: str | None = None, **kwargs: Any) -> Any:
+        """Run a structured completion with configured defaults, retries, and tracking."""
+        effective_stage = self.stage if stage is None else stage
+        if effective_stage is not None and effective_stage not in STAGES:
+            raise ValueError(f"unknown stage {effective_stage!r}: expected one of {', '.join(STAGES)}")
+        if self.config is None:
+            result, _ = self.create_with_completion(**kwargs)
+            return result
+        kwargs.setdefault("temperature", self.config.temperature)
+        if self.config.service_tier is not None:
+            kwargs.setdefault("service_tier", self.config.service_tier)
+        if self.config.top_p is not None:
+            kwargs.setdefault("top_p", self.config.top_p)
+        if self.config.top_k is not None:
+            extra = kwargs.setdefault("extra_body", {})
+            extra.setdefault("top_k", self.config.top_k)
+        _apply_budget(kwargs, self.config)
+        result, completion = _call_with_retry(
+            lambda call_kwargs: self.create_with_completion(**call_kwargs),
+            kwargs,
+            self.config,
+            tracker=self.tracker,
+            stage=effective_stage,
+        )
+        if self.tracker is not None:
+            _track_completion(self.tracker, completion, stage=effective_stage)
         return result
 
-
-class _Chat:
-    def __init__(self, client: "_StructuredClient"):
-        self.completions = _Completions(client)
-
-
-class _StructuredClient:
-    """Structured-output chat client over a plain ``OpenAI`` instance.
-
-    Call sites pass ``response_model=SomePydanticModel`` and receive the
-    validated pydantic object from ``chat.completions.create``. The completion
-    is constrained with the native ``json_schema`` ``response_format`` (or a
-    ``json_object`` plus schema-in-prompt fallback via
-    ``StructuredOutputMode.JSON``) and parsed locally. Each call is a single
-    attempt; the retry loop with error hints lives in the tracking wrapper
-    (``_retry_with_validation``), which finally raises
-    ``ValidationRetryExhausted`` when ``max_retries`` runs out. API and
-    transport errors from the OpenAI SDK propagate untouched. Streaming is
-    not supported.
-    """
-
-    def __init__(self, openai_client: OpenAI, mode: StructuredOutputMode = StructuredOutputMode.JSON):
-        self._openai = openai_client
-        self.mode = mode
-        self.chat = _Chat(self)
-
     def create_with_completion(self, **kwargs: Any) -> tuple[Any, Any]:
-        """Return ``(validated_model, raw_completion)`` for a single attempt.
-
-        Without ``response_model`` the raw completion passes through for both
-        elements, mirroring the previous client stack's seam. A parse or
-        validation failure raises ``ValidationRetryExhausted`` with the failed
-        attempt; the tracking wrapper owns retrying it with an error hint.
-        """
+        """Return ``(validated_model, raw_completion)`` for a single attempt."""
         response_model = kwargs.pop("response_model", None)
-        # Retrying is the tracking wrapper's job. Accept and drop the kwarg
-        # so direct callers (e.g. the health probe) can pass it and the SDK's
-        # create(), which rejects it, never sees it.
         kwargs.pop("max_retries", None)
         if response_model is None:
             completion = self._openai.chat.completions.create(**kwargs)
@@ -598,31 +646,26 @@ class _StructuredClient:
     def _response_format(self, response_model: type[BaseModel], messages: list[dict[str, Any]]) -> dict[str, Any]:
         schema = response_model.model_json_schema()
         if self.mode is StructuredOutputMode.JSON:
-            # JSON fallback: json_object plus the schema appended to the system prompt.
             schema_text = (
                 "Respond with a single JSON object that matches this JSON schema exactly:\n"
                 f"{json.dumps(schema, indent=2, ensure_ascii=False)}"
             )
-            if messages and messages[0].get("role") == "system":
-                messages[0] = {**messages[0], "content": f"{messages[0].get('content', '')}\n\n{schema_text}"}
-            else:
-                messages.insert(0, {"role": "system", "content": schema_text})
+            _append_to_system_message(messages, schema_text, sep="\n\n")
             return {"type": "json_object"}
         if self.mode is StructuredOutputMode.JSON_SCHEMA_WITH_PROMPT:
-            _append_schema_block(messages, schema)
+            _append_to_system_message(messages, _schema_block(schema))
         return {
             "type": "json_schema",
             "json_schema": {"name": response_model.__name__, "schema": schema},
         }
 
 
-def _append_schema_block(messages: list[dict[str, Any]], schema: dict[str, Any]) -> None:
-    """Append the instructor-worded schema block to the first system message."""
-    block = _schema_block(schema)
+def _append_to_system_message(messages: list[dict[str, Any]], text: str, *, sep: str = "") -> None:
+    """Append text to the leading system message, or insert one if absent."""
     if messages and messages[0].get("role") == "system":
-        messages[0] = {**messages[0], "content": f"{messages[0].get('content', '')}{block}"}
+        messages[0] = {**messages[0], "content": f"{messages[0].get('content', '')}{sep}{text}"}
     else:
-        messages.insert(0, {"role": "system", "content": block.strip("\n")})
+        messages.insert(0, {"role": "system", "content": text.strip("\n")})
 
 
 def _parse_completion(completion: Any, response_model: type[BaseModel]) -> Any:
@@ -644,28 +687,3 @@ def _finish_reason(completion: Any) -> str | None:
         return reason if isinstance(reason, str) else None  # narrow from Any
     except (AttributeError, IndexError):
         return None
-
-
-def _wrap_with_tracking(client: _StructuredClient, tracker: TokenTracker, config: LLMConfig) -> None:
-    def _do_call(kwargs):
-        return client.create_with_completion(**kwargs)
-
-    def tracked_create(**kwargs):
-        kwargs.setdefault("temperature", config.temperature)
-        if config.service_tier is not None:
-            kwargs.setdefault("service_tier", config.service_tier)
-        if config.top_p is not None:
-            kwargs.setdefault("top_p", config.top_p)
-        if config.top_k is not None:
-            extra = kwargs.setdefault("extra_body", {})
-            extra.setdefault("top_k", config.top_k)
-        _apply_budget(kwargs, config)
-        tracker._thread_local.current_messages = kwargs.get("messages")
-        try:
-            result, completion = _call_with_retry(_do_call, kwargs, config, tracker=tracker)
-        finally:
-            tracker._thread_local.current_messages = None
-        _track_completion(tracker, completion)
-        return result
-
-    client.chat.completions.create = tracked_create  # type: ignore[method-assign,assignment]

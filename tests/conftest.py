@@ -1,6 +1,5 @@
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
 
 # Add tests directory and project root to path for experiments imports
 sys.path.insert(0, str(Path(__file__).parent))
@@ -36,5 +35,11 @@ def mock_config():
 
 @pytest.fixture
 def mock_client():
-    client = MagicMock()
-    return client
+    return stage_mock_client()
+
+
+def stage_mock_client():
+    """Return a MagicMock client whose for_stage routes to ``.complete``."""
+    from fakes import make_mock_client
+
+    return make_mock_client()

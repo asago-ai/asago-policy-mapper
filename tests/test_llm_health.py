@@ -26,7 +26,7 @@ def mock_probe():
         api = factory.return_value.__enter__.return_value
         api.models.list.return_value = SimpleNamespace(data=[SimpleNamespace(id=MODEL)])
         client = wrap.return_value
-        client.chat.completions.create.return_value = ProbeAnswer(answer="Ready")
+        client.complete.return_value = ProbeAnswer(answer="Ready")
         yield factory, api, wrap, client
 
 
@@ -46,7 +46,7 @@ def test_probe_checks_structured_inference_with_bounded_requests(mock_probe):
     factory.assert_called_once_with(base_url=BASE_URL, api_key="none", timeout=PROBE_TIMEOUT_SECONDS, max_retries=0)
     api.models.list.assert_called_once_with()
     wrap.assert_called_once_with(api, mode=StructuredOutputMode.JSON_SCHEMA)
-    call = client.chat.completions.create.call_args.kwargs
+    call = client.complete.call_args.kwargs
     assert call["model"] == MODEL
     assert call["response_model"] is ProbeAnswer
     assert call["max_tokens"] == 128
@@ -90,32 +90,30 @@ def test_probe_rejects_missing_model(mock_probe):
 
 def test_probe_reports_backend_crash_without_retry(mock_probe):
     factory, _, _, client = mock_probe
-    client.chat.completions.create.side_effect = _server_error()
+    client.complete.side_effect = _server_error()
 
     with pytest.raises(LLMHealthError, match="LLM inference probe failed.*segmentation fault"):
         probe_llm(BASE_URL, MODEL)
 
-    client.chat.completions.create.assert_called_once()
+    client.complete.assert_called_once()
     factory.return_value.__exit__.assert_called_once()
 
 
 def test_probe_reports_inference_timeout_as_failure(mock_probe):
     _, _, _, client = mock_probe
-    client.chat.completions.create.side_effect = APITimeoutError(
-        request=httpx.Request("POST", f"{BASE_URL}/chat/completions")
-    )
+    client.complete.side_effect = APITimeoutError(request=httpx.Request("POST", f"{BASE_URL}/chat/completions"))
 
     with pytest.raises(LLMHealthError, match="LLM inference probe failed") as exc:
         probe_llm(BASE_URL, MODEL)
 
     assert not isinstance(exc.value, LLMUnavailableError)
-    client.chat.completions.create.assert_called_once()
+    client.complete.assert_called_once()
 
 
 @pytest.mark.parametrize("answer", ["", "  "])
 def test_probe_rejects_empty_completion(mock_probe, answer):
     _, _, _, client = mock_probe
-    client.chat.completions.create.return_value = ProbeAnswer(answer=answer)
+    client.complete.return_value = ProbeAnswer(answer=answer)
 
     with pytest.raises(LLMHealthError, match="The completion contains no answer"):
         probe_llm(BASE_URL, MODEL)
