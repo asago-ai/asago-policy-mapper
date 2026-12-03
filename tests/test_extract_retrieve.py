@@ -2,7 +2,8 @@ from unittest.mock import MagicMock
 
 from conftest import stage_mock_client
 
-from asago_policy_mapper.extract.models import LLMCallRecord, ScoredCandidate, _JudgeVerdict, _JudgeVerdicts
+from asago_policy_mapper.assessors.llm_judge import _JudgeVerdict, _JudgeVerdicts
+from asago_policy_mapper.extract.models import LLMCallRecord, ScoredCandidate
 from asago_policy_mapper.extract.parse import Chunk
 from asago_policy_mapper.extract.retrieve import (
     build_chunk_contexts,

@@ -15,6 +15,7 @@ from fakes import (
     stubbed_llm_client,
 )
 
+from asago_policy_mapper.assessors.llm_judge import _JudgeVerdicts
 from asago_policy_mapper.extract.attribute import (
     ground_and_extract_evidence,
     ground_risk_group,
@@ -23,7 +24,6 @@ from asago_policy_mapper.extract.attribute import (
 )
 from asago_policy_mapper.extract.models import (
     LLMCallRecord,
-    _JudgeVerdicts,
     _RiskEvidence,
     _RiskEvidenceList,
 )
