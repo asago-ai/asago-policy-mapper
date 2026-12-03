@@ -20,6 +20,7 @@ from asago_policy_mapper.extract.pipeline import (
     _run_expansion,
     _run_variant_grounding,
 )
+from asago_policy_mapper.llm import CallOutcome
 from asago_policy_mapper.prompts import render_prompt
 
 # ---------------------------------------------------------------------------
@@ -136,47 +137,49 @@ class TestGroundVariants:
     def test_selective_grounding(self):
         """LLM grounds 2 of 6 variants; only those 2 are returned."""
         mock_client = stage_mock_client()
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id=VARIANTS[0]["risk_id"],
-                    grounded=True,
-                    confidence="high",
-                    quotes=["facial recognition data was collected without consent"],
-                ),
-                _RiskEvidence(
-                    risk_id=VARIANTS[1]["risk_id"],
-                    grounded=False,
-                    confidence="low",
-                    quotes=[],
-                    rejection_reason="No health data mentioned.",
-                ),
-                _RiskEvidence(
-                    risk_id=VARIANTS[2]["risk_id"],
-                    grounded=False,
-                    confidence="low",
-                    quotes=[],
-                    rejection_reason="No financial data mentioned.",
-                ),
-                _RiskEvidence(
-                    risk_id=VARIANTS[3]["risk_id"],
-                    grounded=True,
-                    confidence="medium",
-                    quotes=["GPS tracking without user awareness"],
-                ),
-                _RiskEvidence(
-                    risk_id=VARIANTS[4]["risk_id"],
-                    grounded=False,
-                    confidence="low",
-                    quotes=[],
-                ),
-                _RiskEvidence(
-                    risk_id=VARIANTS[5]["risk_id"],
-                    grounded=False,
-                    confidence="low",
-                    quotes=[],
-                ),
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id=VARIANTS[0]["risk_id"],
+                        grounded=True,
+                        confidence="high",
+                        quotes=["facial recognition data was collected without consent"],
+                    ),
+                    _RiskEvidence(
+                        risk_id=VARIANTS[1]["risk_id"],
+                        grounded=False,
+                        confidence="low",
+                        quotes=[],
+                        rejection_reason="No health data mentioned.",
+                    ),
+                    _RiskEvidence(
+                        risk_id=VARIANTS[2]["risk_id"],
+                        grounded=False,
+                        confidence="low",
+                        quotes=[],
+                        rejection_reason="No financial data mentioned.",
+                    ),
+                    _RiskEvidence(
+                        risk_id=VARIANTS[3]["risk_id"],
+                        grounded=True,
+                        confidence="medium",
+                        quotes=["GPS tracking without user awareness"],
+                    ),
+                    _RiskEvidence(
+                        risk_id=VARIANTS[4]["risk_id"],
+                        grounded=False,
+                        confidence="low",
+                        quotes=[],
+                    ),
+                    _RiskEvidence(
+                        risk_id=VARIANTS[5]["risk_id"],
+                        grounded=False,
+                        confidence="low",
+                        quotes=[],
+                    ),
+                ]
+            )
         )
 
         result = ground_variants(
@@ -213,16 +216,18 @@ class TestGroundVariants:
     def test_none_grounded(self):
         """LLM grounds 0 variants; empty result."""
         mock_client = stage_mock_client()
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id=v["risk_id"],
-                    grounded=False,
-                    confidence="low",
-                    quotes=[],
-                )
-                for v in VARIANTS
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id=v["risk_id"],
+                        grounded=False,
+                        confidence="low",
+                        quotes=[],
+                    )
+                    for v in VARIANTS
+                ]
+            )
         )
 
         result = ground_variants(
@@ -261,15 +266,17 @@ class TestGroundVariants:
     def test_ignores_unknown_variant_ids(self):
         """Verdicts for IDs not in the variant list are ignored."""
         mock_client = stage_mock_client()
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id="some-unknown-id",
-                    grounded=True,
-                    confidence="high",
-                    quotes=["Some evidence."],
-                ),
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id="some-unknown-id",
+                        grounded=True,
+                        confidence="high",
+                        quotes=["Some evidence."],
+                    ),
+                ]
+            )
         )
 
         result = ground_variants(
@@ -289,15 +296,17 @@ class TestGroundVariants:
     def test_skips_empty_quotes(self):
         """Grounded verdict with only empty quotes → not included."""
         mock_client = stage_mock_client()
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id=VARIANTS[0]["risk_id"],
-                    grounded=True,
-                    confidence="high",
-                    quotes=["", "  ", ""],
-                ),
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id=VARIANTS[0]["risk_id"],
+                        grounded=True,
+                        confidence="high",
+                        quotes=["", "  ", ""],
+                    ),
+                ]
+            )
         )
 
         result = ground_variants(
@@ -316,15 +325,17 @@ class TestGroundVariants:
 
     def test_captures_call_record(self, mock_client):
         """Call collector records a variant_grounding stage entry."""
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id=VARIANTS[0]["risk_id"],
-                    grounded=True,
-                    confidence="high",
-                    quotes=["Biometric data collected."],
-                ),
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id=VARIANTS[0]["risk_id"],
+                        grounded=True,
+                        confidence="high",
+                        quotes=["Biometric data collected."],
+                    ),
+                ]
+            )
         )
 
         collector: list[LLMCallRecord] = []
@@ -387,15 +398,17 @@ class TestGroundVariantsOne:
     def test_returns_grounded_variants(self):
         """_ground_variants_one calls ground_variants and returns results."""
         mock_client = stage_mock_client()
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id=VARIANTS[0]["risk_id"],
-                    grounded=True,
-                    confidence="high",
-                    quotes=["biometric data"],
-                ),
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id=VARIANTS[0]["risk_id"],
+                        grounded=True,
+                        confidence="high",
+                        quotes=["biometric data"],
+                    ),
+                ]
+            )
         )
 
         parent = _make_parent_match(chunk_index=0)
@@ -463,15 +476,17 @@ class TestRunVariantGrounding:
     def test_partitions_parent_and_non_parent(self):
         """Parent matches get variant grounding; non-parent pass through."""
         mock_client = stage_mock_client()
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id=VARIANTS[0]["risk_id"],
-                    grounded=True,
-                    confidence="high",
-                    quotes=["biometric data"],
-                ),
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id=VARIANTS[0]["risk_id"],
+                        grounded=True,
+                        confidence="high",
+                        quotes=["biometric data"],
+                    ),
+                ]
+            )
         )
 
         parent = _make_parent_match(chunk_index=0)
@@ -495,15 +510,17 @@ class TestRunVariantGrounding:
     def test_variant_inherits_parent_scores(self):
         """Variant matches inherit the parent's retrieval scores."""
         mock_client = stage_mock_client()
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id=VARIANTS[1]["risk_id"],
-                    grounded=True,
-                    confidence="medium",
-                    quotes=["health records"],
-                ),
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id=VARIANTS[1]["risk_id"],
+                        grounded=True,
+                        confidence="medium",
+                        quotes=["health records"],
+                    ),
+                ]
+            )
         )
 
         parent = _make_parent_match(chunk_index=0)
@@ -549,16 +566,18 @@ class TestRunVariantGrounding:
     def test_zero_variants_grounded_drops_parent(self):
         """If LLM grounds zero variants, parent is dropped entirely."""
         mock_client = stage_mock_client()
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id=v["risk_id"],
-                    grounded=False,
-                    confidence="low",
-                    quotes=[],
-                )
-                for v in VARIANTS
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id=v["risk_id"],
+                        grounded=False,
+                        confidence="low",
+                        quotes=[],
+                    )
+                    for v in VARIANTS
+                ]
+            )
         )
 
         parent = _make_parent_match(chunk_index=0)
@@ -578,15 +597,17 @@ class TestRunVariantGrounding:
     def test_uses_chunk_contexts_when_provided(self):
         """When chunk_contexts is provided, uses padded text instead of raw chunk."""
         mock_client = stage_mock_client()
-        mock_client.complete.return_value = _RiskEvidenceList(
-            items=[
-                _RiskEvidence(
-                    risk_id=VARIANTS[0]["risk_id"],
-                    grounded=True,
-                    confidence="high",
-                    quotes=["biometric data from padded context"],
-                ),
-            ]
+        mock_client.complete.return_value = CallOutcome(
+            _RiskEvidenceList(
+                items=[
+                    _RiskEvidence(
+                        risk_id=VARIANTS[0]["risk_id"],
+                        grounded=True,
+                        confidence="high",
+                        quotes=["biometric data from padded context"],
+                    ),
+                ]
+            )
         )
 
         parent = _make_parent_match(chunk_index=0)

@@ -210,7 +210,7 @@ def test_structured_output(llm_client, llm_config):
         response_model=SimpleAnswer,
         messages=[{"role": "user", "content": "What color is the sky on a clear day? Answer briefly."}],
         max_tokens=256,
-    )
+    ).value
     assert isinstance(result, SimpleAnswer)
     assert result.answer
     assert isinstance(result.confidence, float)
@@ -238,7 +238,7 @@ def test_retry_on_validation(llm_client, llm_config):
             }
         ],
         max_tokens=256,
-    )
+    ).value
     assert isinstance(result, ConstrainedAnswer)
     assert result.verdict in ("yes", "no")
     assert result.reason

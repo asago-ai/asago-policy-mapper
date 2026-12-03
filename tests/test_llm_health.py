@@ -14,7 +14,7 @@ from llm_health import (
 )
 from openai import APIConnectionError, APITimeoutError, InternalServerError, OpenAI
 
-from asago_policy_mapper.llm import StructuredOutputMode
+from asago_policy_mapper.llm import CallOutcome, StructuredOutputMode
 
 BASE_URL = "http://localhost:11434/v1"
 MODEL = "gemma3:1b"
@@ -26,7 +26,7 @@ def mock_probe():
         api = factory.return_value.__enter__.return_value
         api.models.list.return_value = SimpleNamespace(data=[SimpleNamespace(id=MODEL)])
         client = wrap.return_value
-        client.complete.return_value = ProbeAnswer(answer="Ready")
+        client.complete.return_value = CallOutcome(ProbeAnswer(answer="Ready"))
         yield factory, api, wrap, client
 
 
@@ -113,7 +113,7 @@ def test_probe_reports_inference_timeout_as_failure(mock_probe):
 @pytest.mark.parametrize("answer", ["", "  "])
 def test_probe_rejects_empty_completion(mock_probe, answer):
     _, _, _, client = mock_probe
-    client.complete.return_value = ProbeAnswer(answer=answer)
+    client.complete.return_value = CallOutcome(ProbeAnswer(answer=answer))
 
     with pytest.raises(LLMHealthError, match="The completion contains no answer"):
         probe_llm(BASE_URL, MODEL)

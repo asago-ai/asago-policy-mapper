@@ -12,6 +12,7 @@ from asago_policy_mapper.extract.retrieve import (
     classify_candidates,
     judge_borderline,
 )
+from asago_policy_mapper.llm import CallOutcome
 
 
 def test_build_padded_text_middle_chunk():
@@ -169,8 +170,8 @@ def test_classify_candidates_bm25_rescue_rank_based():
 
 def test_judge_borderline_accepts_relevant():
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = MagicMock(
-        items=[MagicMock(risk_id="R-001", relevant=True, justification="Text discusses bias.")]
+    mock_client.complete.return_value = CallOutcome(
+        MagicMock(items=[MagicMock(risk_id="R-001", relevant=True, justification="Text discusses bias.")])
     )
     candidates = [
         ScoredCandidate(
@@ -192,8 +193,8 @@ def test_judge_borderline_accepts_relevant():
 
 def test_judge_borderline_rejects_irrelevant():
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = MagicMock(
-        items=[MagicMock(risk_id="R-005", relevant=False, justification="No mention of jobs.")]
+    mock_client.complete.return_value = CallOutcome(
+        MagicMock(items=[MagicMock(risk_id="R-005", relevant=False, justification="No mention of jobs.")])
     )
     candidates = [
         ScoredCandidate(
@@ -221,8 +222,8 @@ def test_judge_borderline_empty_candidates():
 
 def test_judge_borderline_captures_call():
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = _JudgeVerdicts(
-        items=[_JudgeVerdict(risk_id="R-001", relevant=True, justification="Relevant")]
+    mock_client.complete.return_value = CallOutcome(
+        _JudgeVerdicts(items=[_JudgeVerdict(risk_id="R-001", relevant=True, justification="Relevant")])
     )
     candidates = [
         ScoredCandidate(
@@ -263,7 +264,7 @@ def test_judge_borderline_captures_call():
 def test_judge_borderline_no_collector():
     """Existing behavior: no collector arg, no error."""
     mock_client = stage_mock_client()
-    mock_client.complete.return_value = _JudgeVerdicts(items=[])
+    mock_client.complete.return_value = CallOutcome(_JudgeVerdicts(items=[]))
     candidates = [
         ScoredCandidate(
             risk_id="R-001",

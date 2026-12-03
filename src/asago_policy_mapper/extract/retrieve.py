@@ -248,6 +248,7 @@ def _record_judge_call(
     duration_ms: float,
     batch_accepted: int,
     batch_size: int,
+    prompt_shortenings: list[dict] | tuple[dict, ...] = (),
 ) -> None:
     number = next_call_number(records, counts=_counts_judge)
     records.append(
@@ -260,6 +261,7 @@ def _record_judge_call(
             response=[v.model_dump() for v in verdicts],
             duration_ms=duration_ms,
             result_summary=f"{batch_accepted}/{batch_size} accepted",
+            prompt_shortenings=list(prompt_shortenings),
         )
     )
 
@@ -270,8 +272,8 @@ def _judge_batch(
     client,
     model: str,
     prompt_name: str,
-) -> tuple[list[ScoredCandidate], list, list, float]:
-    """Judge one batch; return (accepted candidates, messages, verdicts, duration_ms)."""
+) -> tuple[list[ScoredCandidate], list, list, float, list[dict]]:
+    """Judge one batch; return (accepted, messages, verdicts, duration_ms, shortenings)."""
     messages = render_prompt(
         prompt_name,
         {
@@ -283,18 +285,18 @@ def _judge_batch(
     )
 
     t0 = time.time()
-    verdicts_resp = client.for_stage("judge").complete(
+    outcome = client.for_stage("judge").complete(
         model=model,
         response_model=_JudgeVerdicts,
         messages=messages,
     )
-    verdicts = verdicts_resp.items
+    verdicts = outcome.value.items
     duration_ms = (time.time() - t0) * 1000
 
     batch_ids = {c.risk_id for c in batch}
     accepted_ids = {v.risk_id for v in verdicts if v.relevant and v.risk_id in batch_ids}
     accepted = [c for c in batch if c.risk_id in accepted_ids]
-    return accepted, messages, verdicts, duration_ms
+    return accepted, messages, verdicts, duration_ms, list(outcome.shortenings)
 
 
 def judge_borderline(
@@ -319,7 +321,9 @@ def judge_borderline(
     result: list[ScoredCandidate] = []
 
     for batch in batches:
-        accepted, messages, verdicts, duration_ms = _judge_batch(batch, chunk_text, client, model, prompt_name)
+        accepted, messages, verdicts, duration_ms, shortenings = _judge_batch(
+            batch, chunk_text, client, model, prompt_name
+        )
         result.extend(accepted)
 
         if records is not None:
@@ -332,6 +336,7 @@ def judge_borderline(
                 duration_ms=duration_ms,
                 batch_accepted=len(accepted),
                 batch_size=len(batch),
+                prompt_shortenings=shortenings,
             )
 
     return result
