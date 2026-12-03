@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -25,6 +26,18 @@ RELEVANCE_QUESTION_V1 = Question(
         "the risk or its specific technical concept, describes its mitigation, "
         "management or oversight, or establishes a governance framework that "
         "inherently covers it."
+    ),
+)
+
+GROUNDING_LIKELIHOOD_QUESTION_V1 = Question(
+    question_id="grounding-likelihood",
+    version="1",
+    criterion=(
+        "A candidate risk is worth grounding when the policy passage "
+        "plausibly contains evidence for it: the passage names the risk or "
+        "its specific technical concept, describes its mitigation, "
+        "management or oversight, or establishes a governance framework "
+        "that inherently covers it."
     ),
 )
 
@@ -90,6 +103,7 @@ class AnswerBatch:
     unmatched_ids: tuple[str, ...]
     latency_ms: float
     exchange: dict | None
+    latency_recorded: bool = False
 
 
 class Assessor(Protocol):
@@ -153,6 +167,64 @@ class Keep:
         if isinstance(answer, NoAnswer):
             return f"no_answer:{answer.reason}"
         return f"probability:{answer.probability!r}"
+
+
+_MISSING = "missing"
+_UNSUPPORTED = "unsupported"
+_NON_COMPARABLE = "invalid"
+
+
+def _format_threshold(threshold: float) -> str:
+    two = f"{threshold:.2f}"
+    return two if float(two) == threshold else repr(threshold)
+
+
+class DropThreshold:
+    """Rule ``drop-threshold/1``: drop when every probability is <= threshold; fail open otherwise."""
+
+    rule_id: str = "drop-threshold/1"
+
+    def __init__(self, assessor, threshold: float = 0.10):
+        answer_types = getattr(assessor, "answer_types", None) or frozenset()
+        if ProbabilityAnswer not in answer_types:
+            raise TypeError(
+                f"DropThreshold requires an assessor that emits ProbabilityAnswer; "
+                f"got answer_types={sorted(t.__name__ for t in answer_types) or 'none'}"
+            )
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise TypeError(f"DropThreshold threshold must be a number; got {threshold!r}")
+        if not 0.0 <= threshold <= 1.0:
+            # Value comparison before float() so huge ints compare by value instead of overflowing;
+            # NaN fails this comparison too.
+            raise ValueError(f"DropThreshold threshold must be in [0, 1]; got {threshold!r}")
+        self.assessor = assessor
+        self.threshold = threshold
+
+    def decide(self, cases: Sequence[DecisionCase], batch: AnswerBatch) -> list[Decision]:
+        return [self._decide_case(case, batch.answers.get(case.risk_id, ())) for case in cases]
+
+    def _decide_case(self, case: DecisionCase, answers: tuple[Answer, ...]) -> Decision:
+        reason = _fail_open_reason(answers)
+        if reason is not None:
+            return Decision(case.risk_id, True, f"no_answer:{reason}")
+        top = max(a.probability for a in answers if isinstance(a, ProbabilityAnswer))
+        if top <= self.threshold:
+            return Decision(case.risk_id, False, f"p<={_format_threshold(self.threshold)}")
+        return Decision(case.risk_id, True, f"p={top!r}")
+
+
+def _fail_open_reason(answers: tuple[Answer, ...]) -> str | None:
+    """Return the fail-open reason when ``answers`` cannot be safely dropped, else None."""
+    for answer in answers:
+        if isinstance(answer, NoAnswer):
+            return answer.reason
+    if not answers:
+        return _MISSING
+    if any(not isinstance(a, ProbabilityAnswer) for a in answers):
+        return _UNSUPPORTED
+    if any(math.isnan(a.probability) for a in answers if isinstance(a, ProbabilityAnswer)):
+        return _NON_COMPARABLE
+    return None
 
 
 def answer_payloads(answers: Sequence[Answer]) -> list[dict]:
