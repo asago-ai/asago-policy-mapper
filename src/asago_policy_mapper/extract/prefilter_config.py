@@ -46,23 +46,37 @@ class _ProfileBase(BaseModel):
         return DEFAULT_THRESHOLD if value is None else value
 
 
-class HttpPrefilterProfile(_ProfileBase):
-    """Validated YAML profile for an HTTP probability prefilter endpoint."""
+class _HttpProfileBase(_ProfileBase):
+    """Shared validation rules for HTTP-backed prefilter profiles."""
 
-    provider: Literal["http"] = "http"
-    base_url: NonEmptyStrictStr
-    model: NonEmptyStrictStr
-    api_key_env: NonEmptyStrictStr
     timeout_s: PositiveStrictFloat = 30.0
     max_batch: Annotated[int, Strict(), Field(ge=1)] = 32
 
-    @field_validator("base_url")
+    @field_validator("base_url", check_fields=False)
     @classmethod
     def _check_base_url(cls, value: str) -> str:
         return _validate_http_url(value)
 
 
-PrefilterProfile = HttpPrefilterProfile
+class HttpPrefilterProfile(_HttpProfileBase):
+    """Validated YAML profile for a generic HTTP probability prefilter endpoint."""
+
+    provider: Literal["http"] = "http"
+    base_url: NonEmptyStrictStr
+    model: NonEmptyStrictStr
+    api_key_env: NonEmptyStrictStr
+
+
+class JevPrefilterProfile(_HttpProfileBase):
+    """Validated YAML profile for the Jev (TypeSafe System One) prefilter provider."""
+
+    provider: Literal["jev"] = "jev"
+    base_url: NonEmptyStrictStr = "https://api.typesafe.ai"
+    model: NonEmptyStrictStr = "jev-latest"
+    api_key_env: NonEmptyStrictStr = "POLICY_MAPPER_JEV_API_KEY"
+
+
+PrefilterProfile = Annotated[HttpPrefilterProfile | JevPrefilterProfile, Field(discriminator="provider")]
 _PROFILE_ADAPTER: TypeAdapter[PrefilterProfile] = TypeAdapter(PrefilterProfile)
 
 
@@ -99,14 +113,21 @@ def build_prefilter_assessor(
             f"endpoint {profile.base_url!r} is offsite and {profile.api_key_env} is unset; "
             "set the variable or point base_url at a local endpoint"
         )
-    endpoint = ProbabilityEndpoint(
+    endpoint_cls: type[ProbabilityEndpoint] = ProbabilityEndpoint
+    assessor_cls: type[HttpProbabilityAssessor] = HttpProbabilityAssessor
+    if isinstance(profile, JevPrefilterProfile):
+        from asago_policy_mapper.assessors.jev import JevProbabilityAssessor, JevProbabilityEndpoint
+
+        endpoint_cls = JevProbabilityEndpoint
+        assessor_cls = JevProbabilityAssessor
+    endpoint = endpoint_cls(
         base_url=profile.base_url,
         model=profile.model,
         api_key_env=profile.api_key_env,
         timeout_s=float(profile.timeout_s),
         max_batch=profile.max_batch,
     )
-    return HttpProbabilityAssessor(endpoint, api_key=api_key, transport=transport)
+    return assessor_cls(endpoint, api_key=api_key, transport=transport)
 
 
 def build_prefilter(
