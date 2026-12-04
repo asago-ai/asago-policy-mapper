@@ -41,20 +41,49 @@ def _fail_validation(message: str) -> NoReturn:
     raise typer.Exit(1)
 
 
-def _run_needs_llm(no_judge, no_grounding, expand_siblings, query_gen) -> bool:
-    """Tell whether the run makes LLM calls.
-
-    Pure IR runs (no judge, no grounding, no sibling expansion) skip the LLM
-    entirely; query generation always needs one.
-    """
-    return not (no_judge and no_grounding and not expand_siblings) or query_gen
-
-
 def _require_existing_policy_files(policy_files) -> None:
     """Fail validation unless every policy file exists."""
     for pf in policy_files:
         if not pf.exists():
             _fail_validation(f"{pf} does not exist")
+
+
+def _explicit_option_names(param_names: tuple[str, ...]) -> frozenset[str]:
+    """Collect the dashed CLI names of the parameters passed on the command line."""
+    import click
+
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return frozenset()
+    boolean_pairs = {"expand_siblings", "query_gen"}
+    explicit = set()
+    for name in param_names:
+        source = ctx.get_parameter_source(name)
+        if source != click.core.ParameterSource.COMMANDLINE:
+            continue
+        dashed = "--" + name.replace("_", "-")
+        if name in boolean_pairs and not ctx.params.get(name, False):
+            dashed = "--no-" + name.replace("_", "-")
+        explicit.add(dashed)
+    return frozenset(explicit)
+
+
+_VALID_OUTPUT_FORMATS = frozenset({"json", "yaml", "both"})
+
+
+def _validate_plan_inputs(output_format: str, prefilter: bool, retrieval) -> str | None:
+    """Return an error message for invalid static extract options, or None."""
+    from asago_policy_mapper.extract.plan import validate_rrf_min_score
+
+    if output_format not in _VALID_OUTPUT_FORMATS:
+        return f"--output-format must be one of: {', '.join(sorted(_VALID_OUTPUT_FORMATS))}"
+    if prefilter and retrieval.no_grounding:
+        return "--prefilter-profile requires grounding; it filters what grounding sees"
+    try:
+        validate_rrf_min_score(retrieval.rrf_min_score)
+    except ValueError as error:
+        return str(error)
+    return None
 
 
 def _validate_extract_options(
@@ -63,27 +92,25 @@ def _validate_extract_options(
     policy_files,
     base_url,
     model,
-    no_judge,
-    no_grounding,
-    expand_siblings,
-    query_gen,
-    prefilter_profile=None,
-) -> bool:
-    """Validate extract options; exit on error. Returns whether the run needs an LLM."""
-    valid_formats = {"json", "yaml", "both"}
-    if output_format not in valid_formats:
-        _fail_validation(f"--output-format must be one of: {', '.join(sorted(valid_formats))}")
+    retrieval,
+    prefilter=False,
+    explicit=frozenset(),
+):
+    """Validate extract options; exit on error. Returns the run's resolved plan."""
+    from asago_policy_mapper.extract.plan import resolve_plan
+
+    error = _validate_plan_inputs(output_format, prefilter, retrieval)
+    if error is not None:
+        _fail_validation(error)
 
     _require_existing_policy_files(policy_files)
 
-    if prefilter_profile is not None and no_grounding:
-        _fail_validation("--prefilter-profile requires grounding; it filters what grounding sees")
+    plan = resolve_plan(retrieval, prefilter=prefilter, explicit=explicit)
+    if plan.needs_llm and not (base_url and model):
+        stages = ", ".join(plan.llm_stages)
+        _fail_validation(f"--base-url/--model required: stages {stages} call an LLM")
 
-    needs_llm = _run_needs_llm(no_judge, no_grounding, expand_siblings, query_gen)
-    if needs_llm and (not base_url or not model):
-        _fail_validation("--base-url and --model are required (unless both --no-judge and --no-grounding are set)")
-
-    return needs_llm
+    return plan
 
 
 def _setup_llm(
@@ -276,8 +303,9 @@ def _build_prefilter(profile_path):
         )
 
 
-def _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_extraction, prefilter=None):
+def _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_extraction, prefilter=None, plan=None):
     """Run the extraction pipeline over the loaded risk catalog."""
+    kwargs = {} if plan is None else {"plan": plan}
     return run_extraction(
         documents=policy_files,
         client=client,
@@ -286,6 +314,7 @@ def _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_e
         retrieval=retrieval,
         ocr=ocr,
         prefilter=prefilter,
+        **kwargs,
     )
 
 
@@ -312,45 +341,45 @@ def _attach_mitigations(result, nexus_base_dir) -> None:
         typer.echo(f"  Mitigations attached from {len(mitigation_index)} risk entries")
 
 
+_GROUNDED_JUDGE_SUFFIX = {"none": " (no cross-encoder)", "auto_promote": " (no LLM judge)"}
+
+
+def _format_extraction_summary(stats, plan) -> str:
+    """Format the one-line stage-counts summary matching ``plan``."""
+    if not plan.grounding:
+        if plan.judge == "llm":
+            return f"  {stats.auto_accepted} auto-accepted, {stats.llm_judged} LLM-judged (no grounding)"
+        mode = "IR-only, query generation" if plan.needs_llm else "IR-only, no LLM stages"
+        return f"  {stats.auto_accepted} auto-accepted ({mode})"
+    suffix = _GROUNDED_JUDGE_SUFFIX.get(plan.judge)
+    if suffix is not None:
+        return f"  {stats.auto_accepted} auto-accepted, {stats.grounding_filtered} grounding-filtered{suffix}"
+    return (
+        f"  {stats.auto_accepted} auto-accepted, {stats.llm_judged} LLM-judged,"
+        f" {stats.grounding_filtered} grounding-filtered"
+    )
+
+
 def _write_extraction_outputs(
     result,
     result_data,
     output,
     output_format,
-    needs_llm,
+    plan,
     tracker,
-    no_judge,
-    no_grounding,
-    no_cross_encoder,
 ) -> None:
     """Write the extraction result as JSON/YAML and echo the run summary."""
-    write_json = output_format in ("json", "both")
-    write_yaml = output_format in ("yaml", "both")
-
-    if write_json:
+    if output_format in ("json", "both"):
         json_path = output / "risk-extraction.json"
         json_path.write_text(json.dumps(result_data, indent=2))
         typer.echo(f"Risk extraction written to {json_path}")
-    if write_yaml:
+    if output_format in ("yaml", "both"):
         yaml_path = output / "risk-extraction.yaml"
         yaml_path.write_text(yaml.dump(result_data, default_flow_style=False, sort_keys=False, allow_unicode=True))
         typer.echo(f"Risk extraction written to {yaml_path}")
     typer.echo(f"  {len(result.risks)} risks matched")
-    stats = result.retrieval_stats
-    if no_judge and no_grounding:
-        typer.echo(f"  {stats.auto_accepted} auto-accepted (IR-only, no LLM stages)")
-    elif no_grounding:
-        typer.echo(f"  {stats.auto_accepted} auto-accepted, {stats.llm_judged} LLM-judged (no grounding)")
-    elif no_cross_encoder:
-        typer.echo(
-            f"  {stats.auto_accepted} RRF-accepted, {stats.grounding_filtered} grounding-filtered (no cross-encoder)"
-        )
-    else:
-        typer.echo(
-            f"  {stats.auto_accepted} auto-accepted, {stats.llm_judged} LLM-judged,"
-            f" {stats.grounding_filtered} grounding-filtered"
-        )
-    if needs_llm:
+    typer.echo(_format_extraction_summary(result.retrieval_stats, plan))
+    if plan.needs_llm:
         typer.echo(
             f"Token usage: {tracker.prompt_tokens:,} prompt + {tracker.completion_tokens:,} completion"
             f" = {tracker.total_tokens:,} total ({tracker.calls} calls)"
@@ -475,7 +504,9 @@ def extract(
         False, "--no-cross-encoder", help="Skip cross-encoder reranking and LLM judge; use RRF score floor instead"
     ),
     rrf_min_score: float = typer.Option(
-        0.015, "--rrf-min-score", help="Minimum RRF score for candidates (only used with --no-cross-encoder)"
+        0.015,
+        "--rrf-min-score",
+        help="RRF floor; used with --no-cross-encoder and on every query-generation search (0 = no floor)",
     ),
     colbert_model: str = typer.Option(
         None,
@@ -488,7 +519,9 @@ def extract(
         help="Judge prompt template name (judge_risk, judge_risk_gepa, judge_risk_gepa_demos)",
     ),
     judge_context_tokens: int = typer.Option(
-        0, "--judge-context-tokens", help="Max tokens for judge context window (0=use default sentence padding)"
+        0,
+        "--judge-context-tokens",
+        help="Token budget for judge-only contexts (0=use the grounding context's default padding)",
     ),
     expand_siblings: bool = typer.Option(
         True,
@@ -545,46 +578,6 @@ def extract(
     """Extract risks from policy documents using hybrid retrieval."""
     if no_prefilter:
         prefilter_profile = None
-    needs_llm = _validate_extract_options(
-        output_format=output_format,
-        policy_files=policy_files,
-        base_url=base_url,
-        model=model,
-        no_judge=no_judge,
-        no_grounding=no_grounding,
-        expand_siblings=expand_siblings,
-        query_gen=query_gen,
-        prefilter_profile=prefilter_profile,
-    )
-
-    config, tracker, client = _setup_llm(
-        needs_llm=needs_llm,
-        base_url=base_url,
-        model=model,
-        api_key=api_key,
-        max_concurrent=max_concurrent,
-        max_tokens=max_tokens,
-        output_token_parameter=output_token_parameter,
-        service_tier=service_tier,
-        max_context=max_context,
-        temperature=temperature,
-        top_p=top_p,
-        top_k=top_k,
-    )
-
-    prefilter = _build_prefilter(prefilter_profile)
-
-    output.mkdir(parents=True, exist_ok=True)
-
-    loaded_custom_risks = _load_custom_risks(custom_taxonomy)
-    # Normalize once for every consumer (catalog + mitigation loaders): a blank
-    # --nexus-base-dir / NEXUS_BASE_DIR behaves exactly like unset.
-    nexus_base_dir_override = nexus_base_dir or None
-    all_risks, custom_risk_count = _load_risk_catalog(nexus_base_dir_override, loaded_custom_risks)
-    _warn_risk_text(all_risks, check_risk_text)
-
-    from asago_policy_mapper.extract.pipeline import run_extraction
-
     retrieval = _build_retrieval_config(
         bi_encoder_model=bi_encoder_model,
         bi_encoder_api_key=bi_encoder_api_key,
@@ -614,10 +607,64 @@ def extract(
         no_causal_synthesis=no_causal_synthesis,
         query_gen=query_gen,
     )
+    explicit = _explicit_option_names(
+        (
+            "no_judge",
+            "no_grounding",
+            "no_cross_encoder",
+            "no_causal_synthesis",
+            "expand_siblings",
+            "query_gen",
+            "rrf_min_score",
+            "judge_context_tokens",
+            "prefilter_profile",
+        )
+    )
+    plan = _validate_extract_options(
+        output_format=output_format,
+        policy_files=policy_files,
+        base_url=base_url,
+        model=model,
+        retrieval=retrieval,
+        prefilter=prefilter_profile is not None,
+        explicit=explicit,
+    )
+    for warning in plan.warnings:
+        typer.echo(f"Warning: {warning}", err=True)
+
+    config, tracker, client = _setup_llm(
+        needs_llm=plan.needs_llm,
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        max_concurrent=max_concurrent,
+        max_tokens=max_tokens,
+        output_token_parameter=output_token_parameter,
+        service_tier=service_tier,
+        max_context=max_context,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+    )
+
+    prefilter = _build_prefilter(prefilter_profile)
+
+    output.mkdir(parents=True, exist_ok=True)
+
+    loaded_custom_risks = _load_custom_risks(custom_taxonomy)
+    # Normalize once for every consumer (catalog + mitigation loaders): a blank
+    # --nexus-base-dir / NEXUS_BASE_DIR behaves exactly like unset.
+    nexus_base_dir_override = nexus_base_dir or None
+    all_risks, custom_risk_count = _load_risk_catalog(nexus_base_dir_override, loaded_custom_risks)
+    _warn_risk_text(all_risks, check_risk_text)
+
+    from asago_policy_mapper.extract.pipeline import run_extraction
 
     _echo_extraction_banner(policy_files, all_risks, custom_risk_count)
 
-    result = _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_extraction, prefilter)
+    result = _run_pipeline(
+        policy_files, client, config, all_risks, retrieval, ocr, run_extraction, prefilter, plan=plan
+    )
 
     result.token_usage = tracker.to_dict()
 
@@ -630,11 +677,8 @@ def extract(
         result_data,
         output,
         output_format,
-        needs_llm,
+        plan,
         tracker,
-        no_judge,
-        no_grounding,
-        no_cross_encoder,
     )
 
     _write_extraction_reports(result_data, policy_files, output, ocr, chunk_max_tokens)

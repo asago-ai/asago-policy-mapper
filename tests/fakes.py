@@ -271,6 +271,7 @@ class StubIndex:
         top_k: int = 50,
         bm25_rescue_rank: int = 0,
         rrf_min_score: float = 0.0,
+        rerank: bool | None = None,
         *,
         use_reranker: bool = True,
     ) -> list[ScoredCandidate]:
@@ -280,6 +281,7 @@ class StubIndex:
                 "top_k": top_k,
                 "bm25_rescue_rank": bm25_rescue_rank,
                 "rrf_min_score": rrf_min_score,
+                "rerank": rerank,
                 "use_reranker": use_reranker,
             }
         )
@@ -438,18 +440,27 @@ class FakeNexus:
         return list(self._risks)
 
 
-def validate_extract_kwargs(policy_file, **overrides) -> dict[str, Any]:
+def validate_extract_kwargs(policy_or_dir, **overrides) -> dict[str, Any]:
     """Return a valid kwargs dict for ``cli._validate_extract_options`` with overrides."""
+    from pathlib import Path
+
+    from asago_policy_mapper.extract.models import RetrievalConfig
+
+    path = Path(policy_or_dir)
+    if path.is_dir():
+        policy = path / "policy.md"
+        if not policy.exists():
+            policy.write_text("Policy text for extract validation.")
+    else:
+        policy = path
     base: dict[str, Any] = {
         "output_format": "json",
-        "policy_files": [policy_file],
+        "policy_files": [policy],
         "base_url": "http://localhost:8000/v1",
         "model": "test-model",
-        "no_judge": False,
-        "no_grounding": False,
-        "expand_siblings": False,
-        "query_gen": False,
-        "prefilter_profile": None,
+        "retrieval": RetrievalConfig(query_gen=False),
+        "prefilter": False,
+        "explicit": frozenset(),
     }
     base.update(overrides)
     return base
