@@ -1,9 +1,11 @@
 import json
 import logging
 from pathlib import Path
+from typing import NoReturn
 
 import typer
 import yaml
+from pydantic import ValidationError
 
 from asago_policy_mapper.llm import LLMConfig, TokenTracker, create_client
 
@@ -33,7 +35,7 @@ EXCLUDED_TAXONOMIES = {
 }
 
 
-def _fail_validation(message: str) -> None:
+def _fail_validation(message: str) -> NoReturn:
     """Echo a validation error and exit with code 1."""
     typer.echo(f"Error: {message}", err=True)
     raise typer.Exit(1)
@@ -65,6 +67,7 @@ def _validate_extract_options(
     no_grounding,
     expand_siblings,
     query_gen,
+    prefilter_profile=None,
 ) -> bool:
     """Validate extract options; exit on error. Returns whether the run needs an LLM."""
     valid_formats = {"json", "yaml", "both"}
@@ -72,6 +75,9 @@ def _validate_extract_options(
         _fail_validation(f"--output-format must be one of: {', '.join(sorted(valid_formats))}")
 
     _require_existing_policy_files(policy_files)
+
+    if prefilter_profile is not None and no_grounding:
+        _fail_validation("--prefilter-profile requires grounding; it filters what grounding sees")
 
     needs_llm = _run_needs_llm(no_judge, no_grounding, expand_siblings, query_gen)
     if needs_llm and (not base_url or not model):
@@ -252,12 +258,26 @@ def _echo_extraction_banner(policy_files, all_risks, custom_risk_count) -> None:
         typer.echo(f"Extracting risks from {len(policy_files)} document(s) ({len(all_risks)} Nexus risks loaded)...")
 
 
-def _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_extraction):
-    """Run the extraction pipeline over the loaded risk catalog.
+def _build_prefilter(profile_path):
+    """Load and validate a prefilter profile YAML into a ``GroundingPrefilter``."""
+    if profile_path is None:
+        return None
+    from asago_policy_mapper.extract.prefilter_config import build_prefilter, load_prefilter_profile
 
-    The caller resolves run_extraction so its import happens at the same
-    point as before the refactor, before the extraction banner echoes.
-    """
+    path = Path(profile_path)
+    try:
+        profile = load_prefilter_profile(path)
+        return build_prefilter(profile)
+    except (ValidationError, ValueError, OSError) as exc:
+        _fail_validation(f"--prefilter-profile {path}: {exc}")
+    except ImportError as exc:
+        _fail_validation(
+            f"--prefilter-profile needs the decision extra (httpx); install with: uv sync --extra decision ({exc})"
+        )
+
+
+def _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_extraction, prefilter=None):
+    """Run the extraction pipeline over the loaded risk catalog."""
     return run_extraction(
         documents=policy_files,
         client=client,
@@ -265,6 +285,7 @@ def _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_e
         risks=all_risks,
         retrieval=retrieval,
         ocr=ocr,
+        prefilter=prefilter,
     )
 
 
@@ -501,6 +522,17 @@ def extract(
     query_gen: bool = typer.Option(
         True, "--query-gen/--no-query-gen", help="LLM query generation for retrieval (default: on)"
     ),
+    prefilter_profile: Path | None = typer.Option(
+        None,
+        "--prefilter-profile",
+        envvar="POLICY_MAPPER_PREFILTER_PROFILE",
+        help="YAML profile for the opt-in pre-grounding filter (ProbabilityEndpoint fields plus threshold)",
+    ),
+    no_prefilter: bool = typer.Option(
+        False,
+        "--no-prefilter",
+        help="Turn off the pre-grounding filter, overriding --prefilter-profile and POLICY_MAPPER_PREFILTER_PROFILE",
+    ),
     output_format: str = typer.Option(
         "json", "--output-format", "-f", help="Output format: json, yaml, or both (default: json)"
     ),
@@ -511,6 +543,8 @@ def extract(
     ),
 ):
     """Extract risks from policy documents using hybrid retrieval."""
+    if no_prefilter:
+        prefilter_profile = None
     needs_llm = _validate_extract_options(
         output_format=output_format,
         policy_files=policy_files,
@@ -520,6 +554,7 @@ def extract(
         no_grounding=no_grounding,
         expand_siblings=expand_siblings,
         query_gen=query_gen,
+        prefilter_profile=prefilter_profile,
     )
 
     config, tracker, client = _setup_llm(
@@ -536,6 +571,8 @@ def extract(
         top_p=top_p,
         top_k=top_k,
     )
+
+    prefilter = _build_prefilter(prefilter_profile)
 
     output.mkdir(parents=True, exist_ok=True)
 
@@ -580,7 +617,7 @@ def extract(
 
     _echo_extraction_banner(policy_files, all_risks, custom_risk_count)
 
-    result = _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_extraction)
+    result = _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_extraction, prefilter)
 
     result.token_usage = tracker.to_dict()
 

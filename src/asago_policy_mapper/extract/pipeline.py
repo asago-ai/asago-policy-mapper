@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from contextlib import contextmanager
@@ -21,6 +22,7 @@ from asago_policy_mapper.extract.index import RiskIndex
 from asago_policy_mapper.extract.merge import merge_matches
 from asago_policy_mapper.extract.models import (
     ChunkSummary,
+    DecisionCallRecord,
     EvidenceSpan,
     ExtractionResult,
     FilteredCandidate,
@@ -33,11 +35,21 @@ from asago_policy_mapper.extract.models import (
     _CausalChain,
 )
 from asago_policy_mapper.extract.parse import chunk_documents, parse_document
+from asago_policy_mapper.extract.prefilter import (
+    GroundingPrefilter,
+    _prefilter_dropped_catalog,
+    _record_reentry_parents,
+    prefilter_metadata,
+    run_prefilter_stage,
+)
 from asago_policy_mapper.extract.querygen import generate_queries, group_chunks
 from asago_policy_mapper.extract.retrieve import (
     ChunkResult,
     _counts_judge,
+    _stage_context,
+    _stage_context_value,
     build_chunk_contexts,
+    determine_accepted_by,
     judge_borderline,
     retrieve_chunk,
 )
@@ -48,14 +60,19 @@ logger = logging.getLogger(__name__)
 _QUERY_GEN_MAX_CANDIDATES = 50
 
 
-def _cap_accepted_candidates(chunk_results: list[ChunkResult], limit: int) -> None:
-    """Keep the highest-RRF candidates when query-gen unions exceed the per-chunk cap."""
+def _cap_accepted_candidates(chunk_results: list[ChunkResult], limit: int) -> list[ChunkResult]:
+    """Return chunk results with accepted lists capped to the highest-RRF candidates."""
+    capped: list[ChunkResult] = []
     for cr in chunk_results:
         if cr is None or len(cr.accepted) <= limit:
+            capped.append(cr)
             continue
-        cr.accepted = sorted(cr.accepted, key=lambda c: c.rrf_score, reverse=True)[:limit]
-        cr.stats["auto_accepted"] = len(cr.accepted)
-        cr.stats["candidates_retrieved"] = max(cr.stats.get("candidates_retrieved", 0), len(cr.accepted))
+        top = sorted(cr.accepted, key=lambda c: c.rrf_score, reverse=True)[:limit]
+        stats = dict(cr.stats)
+        stats["auto_accepted"] = len(top)
+        stats["candidates_retrieved"] = max(stats.get("candidates_retrieved", 0), len(top))
+        capped.append(dataclasses.replace(cr, accepted=top, stats=stats))
+    return capped
 
 
 @contextmanager
@@ -124,7 +141,7 @@ def _ground_one(
     context_text="",
 ):
     chunk = chunks[cr.chunk_index]
-    text = context_text if context_text else chunk.text
+    text = _stage_context_value(context_text, chunk)
     merged: dict[str, tuple[list, str]] = {}
     for pass_num in range(1, passes + 1):
         grounded = ground_and_extract_evidence(
@@ -151,12 +168,6 @@ def _ground_one(
             if rid not in merged:
                 merged[rid] = val
     return cr, merged
-
-
-def determine_accepted_by(candidate, *, borderline_judged, use_cross_encoder, no_judge):
-    if candidate in borderline_judged:
-        return "auto_promoted" if no_judge else "llm_judge"
-    return "threshold" if use_cross_encoder else "rrf"
 
 
 def build_risk_match(
@@ -256,7 +267,7 @@ def _run_grounding(
             records,
             grounding_passes,
             grounding_batch_size,
-            chunk_contexts[cr.chunk_index] if chunk_contexts else "",
+            _stage_context(chunk_contexts, cr.chunk_index, chunks),
         )
 
     for cr, grounded in parallel_map_with_calls(
@@ -423,7 +434,7 @@ def _run_judge(
     retrieval,
     call_collector,
     chunk_contexts=None,
-):
+) -> list[ChunkResult]:
     max_workers = config.max_concurrent
     judge_tasks = [(i, cr) for i, cr in enumerate(chunk_results) if cr.borderline]
     logger.info(
@@ -431,11 +442,15 @@ def _run_judge(
         len(judge_tasks),
         retrieval.no_judge,
     )
+    updated = list(chunk_results)
     if retrieval.no_judge:
-        for cr in chunk_results:
+        for i, cr in enumerate(updated):
             if cr.borderline:
-                cr.borderline_judged = list(cr.borderline)
-                cr.accepted.extend(cr.borderline)
+                updated[i] = dataclasses.replace(
+                    cr,
+                    borderline_judged=list(cr.borderline),
+                    accepted=[*cr.accepted, *cr.borderline],
+                )
     elif retrieval.use_cross_encoder:
 
         def _judge_task(task, records):
@@ -458,8 +473,13 @@ def _run_judge(
             call_collector=call_collector,
             counts=_counts_judge,
         ):
-            chunk_results[idx].borderline_judged = judged
-            chunk_results[idx].accepted.extend(judged)
+            cr = updated[idx]
+            updated[idx] = dataclasses.replace(
+                cr,
+                borderline_judged=list(judged),
+                accepted=[*cr.accepted, *judged],
+            )
+    return updated
 
 
 def _build_chunk_risk_map(chunk_results, all_matches, no_grounding):
@@ -580,31 +600,32 @@ def _ground_expansion_groups(
     return expansion_matches, expanded_grounded
 
 
-def _expand_siblings(risks, merged, chunk_results, chunks, stats) -> tuple:
-    """Prepare sibling-expansion candidates and their grounding groups.
+def _index_risk_catalog(risks) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+    """Build ``risk_lookup`` and ``risk_to_parent`` maps from a risk catalog."""
+    risk_lookup: dict[str, dict[str, str]] = {}
+    risk_to_parent: dict[str, str] = {}
+    for r in risks:
+        risk_lookup[r.id] = {"name": r.name or "", "description": r.description or ""}
+        parent = getattr(r, "isPartOf", "") or ""
+        if parent:
+            risk_to_parent[r.id] = parent
+    return risk_lookup, risk_to_parent
 
-    Returns (expanded, groups, risk_lookup): the sibling candidates not yet
-    found, their grounding groups (empty when there are no candidates), and
-    the catalog lookup the matches are built from. Records the candidate and
-    group counts in stats.
-    """
+
+def _expand_siblings(risks, merged, chunk_results, chunks, stats, dropped_ids: set[str] | None = None) -> tuple:
+    """Prepare sibling-expansion candidates and their grounding groups."""
     from asago_policy_mapper.extract.expand import (
         build_expansion_graph,
         expand_with_siblings,
         group_for_grounding,
     )
 
-    risk_lookup = {r.id: {"name": r.name or "", "description": r.description or ""} for r in risks}
-    risk_to_parent = {}
-    for r in risks:
-        parent = getattr(r, "isPartOf", "") or ""
-        if parent:
-            risk_to_parent[r.id] = parent
-
+    risk_lookup, risk_to_parent = _index_risk_catalog(risks)
     expansion_graph = build_expansion_graph(risks)
-    merged_ids = {m.risk_id for m in merged}
-    expanded = expand_with_siblings(merged_ids, expansion_graph, risk_lookup)
+    expanded = expand_with_siblings({m.risk_id for m in merged}, expansion_graph, risk_lookup)
     stats["expanded_candidates"] = len(expanded)
+    if dropped_ids:
+        stats["prefilter_reentered"] = len({er.risk_id for er in expanded} & dropped_ids)
     if not expanded:
         return expanded, [], risk_lookup
 
@@ -632,10 +653,19 @@ def _run_expansion(
     expansion_passes: int = 1,
     variant_map: dict | None = None,
     chunk_contexts=None,
+    prefilter_drops: list[FilteredCandidate] | None = None,
 ) -> tuple[list[RiskMatch], dict]:
     stats = {"expanded_candidates": 0, "expanded_grounded": 0, "expansion_groups": 0}
-    expanded, groups, risk_lookup = _expand_siblings(risks, merged, chunk_results, chunks, stats)
+    dropped_ids, parent_members = (
+        _prefilter_dropped_catalog(prefilter_drops, variant_map) if prefilter_drops else (set(), {})
+    )
+    expanded, groups, risk_lookup = _expand_siblings(
+        risks, merged, chunk_results, chunks, stats, dropped_ids=dropped_ids or None
+    )
+    _record_reentry_parents(stats, parent_members, expanded)
     if not expanded:
+        if dropped_ids:
+            stats["prefilter_reentered_grounded"] = 0
         return merged, stats
 
     logger.info(
@@ -648,6 +678,8 @@ def _run_expansion(
     expansion_matches, stats["expanded_grounded"] = _ground_expansion_groups(
         groups, chunks, documents, index, client, config, max_workers, call_collector, expansion_passes, risk_lookup
     )
+    if dropped_ids:
+        stats["prefilter_reentered_grounded"] = len({m.risk_id for m in expansion_matches} & dropped_ids)
 
     if expansion_matches and variant_map:
         expansion_matches = _run_variant_grounding(
@@ -834,7 +866,7 @@ def _run_retrieval(chunks, index, retrieval, query_results, fallback_chunk_indic
                 )
                 _merge_query_candidates(chunk_results, chunks, qr, candidates)
 
-            _cap_accepted_candidates(chunk_results, _QUERY_GEN_MAX_CANDIDATES)
+            chunk_results = _cap_accepted_candidates(chunk_results, _QUERY_GEN_MAX_CANDIDATES)
 
             retrieval_indices = fallback_chunk_indices | {i for i in range(len(chunks)) if chunk_results[i] is None}
             for i in sorted(retrieval_indices):
@@ -846,8 +878,11 @@ def _run_retrieval(chunks, index, retrieval, query_results, fallback_chunk_indic
     return chunk_results
 
 
-def _build_chunk_summaries(chunk_results, chunks) -> list[ChunkSummary]:
-    """Summarize per-chunk retrieval counters for the ExtractionResult."""
+def _build_chunk_summaries(
+    chunk_results, chunks, chunk_risk_ids: dict[int, list[str]] | None = None
+) -> list[ChunkSummary]:
+    """Summarize per-chunk retrieval counters and accepted risk ids for the ExtractionResult."""
+    risk_map = chunk_risk_ids or {}
     return [
         ChunkSummary(
             index=cr.chunk_index,
@@ -860,6 +895,7 @@ def _build_chunk_summaries(chunk_results, chunks) -> list[ChunkSummary]:
             borderline=cr.stats.get("borderline", 0),
             discarded=cr.stats.get("discarded", 0),
             bm25_rescued=cr.stats.get("bm25_rescued", 0),
+            accepted_risk_ids=sorted(set(risk_map.get(cr.chunk_index, []))),
         )
         for cr in chunk_results
     ]
@@ -891,12 +927,10 @@ def _run_matches_stage(
     return all_matches, all_filtered, grounding_filtered
 
 
-def _build_retrieval_stats(chunk_results, chunks, timing, grounding_filtered, no_judge=False) -> RetrievalStats:
-    """Aggregate per-chunk counters into the run's retrieval stats.
-
-    Under --no-judge the borderline candidates are auto-promoted, not judged,
-    so their count moves from llm_judged to auto_promoted.
-    """
+def _build_retrieval_stats(
+    chunk_results, chunks, timing, grounding_filtered, no_judge=False, prefilter_dropped: int | None = None
+) -> RetrievalStats:
+    """Aggregate per-chunk counters into the run's retrieval stats."""
     judged = sum(len(cr.borderline_judged) for cr in chunk_results)
     return RetrievalStats(
         total_chunks=len(chunks),
@@ -905,12 +939,13 @@ def _build_retrieval_stats(chunk_results, chunks, timing, grounding_filtered, no
         llm_judged=0 if no_judge else judged,
         auto_promoted=judged if no_judge else 0,
         grounding_filtered=grounding_filtered,
+        prefilter_dropped=prefilter_dropped,
         timing_ms=timing,
     )
 
 
 def _build_result_metadata(
-    config, retrieval, expansion_stats, query_results, fallback_chunk_indices, client=None
+    config, retrieval, expansion_stats, query_results, fallback_chunk_indices, client=None, prefilter=None
 ) -> dict:
     """Assemble the run metadata recorded alongside the extraction result."""
     metadata = {
@@ -920,6 +955,8 @@ def _build_result_metadata(
         "expansion_stats": expansion_stats,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    if prefilter is not None:
+        metadata["prefilter"] = prefilter_metadata(prefilter)
     mode = getattr(client, "mode", None)
     if isinstance(mode, StructuredOutputMode):
         metadata["structured_output_mode"] = mode.value
@@ -967,12 +1004,9 @@ def _run_expansion_stage(
     chunk_contexts,
     max_workers,
     timing,
+    prefilter_drops=None,
 ) -> tuple[list, dict]:
-    """Expand to sibling risks and ground them; grounded runs only.
-
-    Returns the (possibly expanded) merged list and the expansion stats; the
-    counters stay at zero when the stage is skipped.
-    """
+    """Expand to sibling risks and ground them; grounded runs only."""
     if retrieval.expand_siblings and not retrieval.no_grounding and client is not None:
         with timed(timing, "expansion_ms"):
             merged, expansion_stats = _run_expansion(
@@ -989,6 +1023,7 @@ def _run_expansion_stage(
                 expansion_passes=retrieval.expansion_passes,
                 variant_map=index.variant_map if index.variant_map else None,
                 chunk_contexts=chunk_contexts,
+                prefilter_drops=prefilter_drops,
             )
             return merged, expansion_stats
     return merged, _EMPTY_EXPANSION_STATS.copy()
@@ -1009,23 +1044,20 @@ def _run_causal_synthesis_stage(merged, chunks, client, config, retrieval, call_
     return merged
 
 
-def _expand_chunk_variants(chunk_results, index):
-    """Expand collapsed parent candidates back to their variants in place.
-
-    Ungrounded runs keep the variant granularity at match time, so the
-    accepted and borderline lists are re-expanded per chunk.
-    """
-    for cr in chunk_results:
-        cr.accepted = index.expand_variants(cr.accepted)
-        cr.borderline = index.expand_variants(cr.borderline)
+def _expand_chunk_variants(chunk_results, index) -> list[ChunkResult]:
+    """Return chunk results with collapsed parent candidates expanded back to variants."""
+    return [
+        dataclasses.replace(
+            cr,
+            accepted=index.expand_variants(cr.accepted),
+            borderline=index.expand_variants(cr.borderline),
+        )
+        for cr in chunk_results
+    ]
 
 
 def _parse_and_chunk(documents, ocr, retrieval, timing) -> tuple | None:
-    """Parse documents and chunk them; returns (parsed, chunks, contexts) or None.
-
-    None means the run short-circuits: every document parsed empty or the
-    documents produced no chunks. The parse and chunk stages are timed.
-    """
+    """Parse documents and chunk them; returns (parsed, chunks, contexts) or None."""
     with timed(timing, "parse_ms"):
         parsed = [parse_document(doc, ocr=ocr) for doc in documents]
         parsed = [p for p in parsed if p.content.strip()]
@@ -1050,8 +1082,11 @@ def run_extraction(
     retrieval: RetrievalConfig | None = None,
     *,
     ocr: bool = False,
+    prefilter: GroundingPrefilter | None = None,
 ) -> ExtractionResult:
     retrieval = retrieval or RetrievalConfig()
+    if prefilter is not None and retrieval.no_grounding:
+        raise ValueError("prefilter requires grounding; it filters what grounding sees, so --no-grounding refuses it")
     timing: dict[str, float] = {}
     max_workers = config.max_concurrent
 
@@ -1085,12 +1120,10 @@ def run_extraction(
     )
 
     if index.variant_map and retrieval.no_grounding:
-        _expand_chunk_variants(chunk_results, index)
-
-    chunk_summaries = _build_chunk_summaries(chunk_results, chunks)
+        chunk_results = _expand_chunk_variants(chunk_results, index)
 
     with timed(timing, "judge_ms"):
-        _run_judge(
+        chunk_results = _run_judge(
             chunk_results,
             chunks,
             client,
@@ -1100,17 +1133,27 @@ def run_extraction(
             chunk_contexts=chunk_contexts,
         )
 
+    prefilter_drops: list[FilteredCandidate] = []
+    decision_calls: list[DecisionCallRecord] | None = None
+    if prefilter is not None:
+        with timed(timing, "prefilter_ms"):
+            grounding_inputs, prefilter_drops, decision_calls = run_prefilter_stage(
+                chunk_results, chunk_contexts, prefilter, index, retrieval, chunks
+            )
+    else:
+        grounding_inputs = chunk_results
+
     all_matches, all_filtered, grounding_filtered = _run_matches_stage(
-        chunk_results, chunks, client, config, retrieval, index, call_collector, chunk_contexts, timing
+        grounding_inputs, chunks, client, config, retrieval, index, call_collector, chunk_contexts, timing
     )
+    all_filtered = prefilter_drops + all_filtered
 
     all_matches = _run_variant_grounding_stage(
         all_matches, chunks, index, client, config, retrieval, call_collector, chunk_contexts, max_workers, timing
     )
 
     chunk_risk_ids = _build_chunk_risk_map(chunk_results, all_matches, retrieval.no_grounding)
-    for cs in chunk_summaries:
-        cs.accepted_risk_ids = sorted(set(chunk_risk_ids.get(cs.index, [])))
+    chunk_summaries = _build_chunk_summaries(chunk_results, chunks, chunk_risk_ids)
 
     with timed(timing, "merge_ms"):
         merged = merge_matches(all_matches)
@@ -1129,22 +1172,31 @@ def run_extraction(
         chunk_contexts,
         max_workers,
         timing,
+        prefilter_drops=prefilter_drops or None,
     )
 
     merged = _run_causal_synthesis_stage(merged, chunks, client, config, retrieval, call_collector, max_workers, timing)
 
-    total_stats = _build_retrieval_stats(chunk_results, chunks, timing, grounding_filtered, retrieval.no_judge)
+    total_stats = _build_retrieval_stats(
+        chunk_results,
+        chunks,
+        timing,
+        grounding_filtered,
+        retrieval.no_judge,
+        prefilter_dropped=len(prefilter_drops) if prefilter is not None else None,
+    )
 
     return ExtractionResult(
         risks=merged,
         source_documents=[str(d) for d in documents],
         retrieval_stats=total_stats,
         metadata=_build_result_metadata(
-            config, retrieval, expansion_stats, query_results, fallback_chunk_indices, client
+            config, retrieval, expansion_stats, query_results, fallback_chunk_indices, client, prefilter
         ),
         chunks=chunk_summaries,
         llm_calls=call_collector,
         grounding_filtered_candidates=all_filtered,
+        decision_calls=decision_calls,
     )
 
 

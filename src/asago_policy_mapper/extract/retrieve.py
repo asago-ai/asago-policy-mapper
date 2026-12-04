@@ -312,6 +312,19 @@ def _judge_batch(
     return accepted, messages, verdicts, answers.latency_ms, shortenings, decision_log
 
 
+def build_decision_items(decisions: Sequence[Decision], answers: AnswerBatch) -> list[DecisionItem]:
+    """Serialize screening decisions alongside their raw answer payloads."""
+    return [
+        DecisionItem(
+            risk_id=d.risk_id,
+            answers=answer_payloads(answers.answers.get(d.risk_id, ())),
+            keep=d.keep,
+            reason=d.reason,
+        )
+        for d in decisions
+    ]
+
+
 def build_decision_log(
     answers: AnswerBatch,
     decisions: Sequence[Decision],
@@ -323,15 +336,6 @@ def build_decision_log(
     """Assemble the seam's decision log for one assessed batch."""
     if question is None:
         question = RELEVANCE_QUESTION_V1
-    items = [
-        DecisionItem(
-            risk_id=d.risk_id,
-            answers=answer_payloads(answers.answers.get(d.risk_id, ())),
-            keep=d.keep,
-            reason=d.reason,
-        )
-        for d in decisions
-    ]
     system = next((m["content"] for m in messages if m.get("role") == "system"), "")
     return DecisionLog(
         question_id=question.question_id,
@@ -341,7 +345,7 @@ def build_decision_log(
         assessor_id=assessor.assessor_id,
         rule_id=rule.rule_id,
         latency_ms=answers.latency_ms,
-        items=items,
+        items=build_decision_items(decisions, answers),
         unmatched_ids=list(answers.unmatched_ids),
     )
 
@@ -474,3 +478,22 @@ def retrieve_chunk(
             "bm25_rescued": bm25_rescued,
         },
     )
+
+
+def _stage_context_value(context: str, chunk) -> str:
+    """Return ``context`` if non-empty, else ``chunk.text`` (or empty string)."""
+    return context if context else (chunk.text if chunk is not None else "")
+
+
+def _stage_context(chunk_contexts: Sequence[str], chunk_index: int, chunks: Sequence) -> str:
+    """Resolve the text context for ``chunk_index``, falling back to the chunk's own text."""
+    context = chunk_contexts[chunk_index] if chunk_contexts and 0 <= chunk_index < len(chunk_contexts) else ""
+    chunk = chunks[chunk_index] if 0 <= chunk_index < len(chunks) else None
+    return _stage_context_value(context, chunk)
+
+
+def determine_accepted_by(candidate, *, borderline_judged, use_cross_encoder, no_judge):
+    """Label how a candidate entered grounding."""
+    if candidate in borderline_judged:
+        return "auto_promoted" if no_judge else "llm_judge"
+    return "threshold" if use_cross_encoder else "rrf"

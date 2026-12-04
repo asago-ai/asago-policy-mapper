@@ -5,7 +5,7 @@ description = "Policy risk extraction using AI Atlas Nexus risk taxonomy"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "openai>=1.0",
-    "pydantic>=2.0",
+    "pydantic>=2.12",
     "typer>=0.12",
     "pyyaml>=6.0",
     "jinja2>=3.1",

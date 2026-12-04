@@ -1125,9 +1125,10 @@ def test_cap_accepted_candidates_keeps_highest_rrf():
         borderline_judged=[],
         stats={"auto_accepted": 3, "candidates_retrieved": 3},
     )
-    _cap_accepted_candidates([cr], limit=2)
-    assert [c.risk_id for c in cr.accepted] == ["high", "mid"]
-    assert cr.stats["auto_accepted"] == 2
+    (capped,) = _cap_accepted_candidates([cr], limit=2)
+    assert [c.risk_id for c in capped.accepted] == ["high", "mid"]
+    assert capped.stats["auto_accepted"] == 2
+    assert len(cr.accepted) == 3  # original untouched
 
 
 # --- _run_judge unit tests ---
@@ -1158,10 +1159,10 @@ def test_run_judge_no_judge_auto_promotes_borderline(mock_config):
     cr = _chunk_result_with_borderline()
     retrieval = _judge_retrieval(no_judge=True)
 
-    _run_judge([cr], [], MagicMock(), mock_config, retrieval, [])
+    (updated,) = _run_judge([cr], [], MagicMock(), mock_config, retrieval, [])
 
-    assert [c.risk_id for c in cr.borderline_judged] == ["R-003"]
-    assert [c.risk_id for c in cr.accepted] == ["R-001", "R-003"]
+    assert [c.risk_id for c in updated.borderline_judged] == ["R-003"]
+    assert [c.risk_id for c in updated.accepted] == ["R-001", "R-003"]
 
 
 def test_run_judge_no_judge_skips_chunks_without_borderline(mock_config):
@@ -1178,10 +1179,10 @@ def test_run_judge_no_judge_skips_chunks_without_borderline(mock_config):
     )
     retrieval = _judge_retrieval(no_judge=True)
 
-    _run_judge([cr], [], MagicMock(), mock_config, retrieval, [])
+    (updated,) = _run_judge([cr], [], MagicMock(), mock_config, retrieval, [])
 
-    assert cr.borderline_judged == []
-    assert [c.risk_id for c in cr.accepted] == ["R-001"]
+    assert updated.borderline_judged == []
+    assert [c.risk_id for c in updated.accepted] == ["R-001"]
 
 
 def test_run_judge_cross_encoder_judges_via_thread_pool(mock_config, monkeypatch):
@@ -1203,14 +1204,14 @@ def test_run_judge_cross_encoder_judges_via_thread_pool(mock_config, monkeypatch
     retrieval = _judge_retrieval()
     contexts = ["context zero", "context one"]
 
-    _run_judge([cr0, cr1], [], MagicMock(), mock_config, retrieval, [], chunk_contexts=contexts)
+    updated0, updated1 = _run_judge([cr0, cr1], [], MagicMock(), mock_config, retrieval, [], chunk_contexts=contexts)
 
     assert judged_by_chunk[0] == ("judge_risk", 15, "context zero")
     assert judged_by_chunk[1] == ("judge_risk", 15, "context one")
-    assert [c.risk_id for c in cr0.borderline_judged] == ["R-003"]
-    assert [c.risk_id for c in cr0.accepted] == ["R-001", "R-003"]
-    assert [c.risk_id for c in cr1.borderline_judged] == ["R-005"]
-    assert [c.risk_id for c in cr1.accepted] == ["R-001", "R-005"]
+    assert [c.risk_id for c in updated0.borderline_judged] == ["R-003"]
+    assert [c.risk_id for c in updated0.accepted] == ["R-001", "R-003"]
+    assert [c.risk_id for c in updated1.borderline_judged] == ["R-005"]
+    assert [c.risk_id for c in updated1.accepted] == ["R-001", "R-005"]
 
 
 def test_run_judge_cross_encoder_without_borderline_makes_no_calls(mock_config, monkeypatch):
