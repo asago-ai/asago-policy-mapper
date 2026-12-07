@@ -293,6 +293,7 @@ class TestStageNames:
             "variant_grounding",
             "expansion_grounding",
             "causal_synthesis",
+            "scope",
         )
 
     @pytest.mark.parametrize("stage", STAGES)

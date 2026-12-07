@@ -126,14 +126,22 @@ def _ground_evidence_batch(
     section: str | None,
     records: list[LLMCallRecord] | None,
     source_windows,
+    system_scope: str | None = None,
 ) -> dict[str, tuple[list[EvidenceSpan], str]]:
     messages = render_prompt(
         "ground_evidence",
         {
             "chunk_text": chunk_text,
             "risks": [
-                {"risk_id": c.risk_id, "risk_name": c.risk_name, "risk_description": c.risk_description} for c in batch
+                {
+                    "risk_id": c.risk_id,
+                    "risk_name": c.risk_name,
+                    "risk_description": c.risk_description,
+                    "risk_type": c.risk_type,
+                }
+                for c in batch
             ],
+            "system_scope": system_scope,
         },
     )
     t0 = time.time()
@@ -177,6 +185,7 @@ def ground_and_extract_evidence(
     records: list[LLMCallRecord] | None = None,
     max_batch_size: int = 0,
     source_windows=None,
+    system_scope: str | None = None,
 ) -> dict[str, tuple[list[EvidenceSpan], str]]:
     if not candidates:
         return {}
@@ -184,7 +193,17 @@ def ground_and_extract_evidence(
     for batch in _batch_items(candidates, max_batch_size):
         result.update(
             _ground_evidence_batch(
-                chunk_text, batch, client, model, document, chunk_index, page, section, records, source_windows
+                chunk_text,
+                batch,
+                client,
+                model,
+                document,
+                chunk_index,
+                page,
+                section,
+                records,
+                source_windows,
+                system_scope,
             )
         )
     return result
@@ -377,6 +396,7 @@ def ground_risk_group(
     document: str,
     *,
     records: list[LLMCallRecord] | None = None,
+    system_scope: str | None = None,
 ) -> dict[str, tuple[list[EvidenceSpan], str]]:
     """Ground a group of related risks against multiple document chunks."""
     if not risks or not chunk_indices:
@@ -386,7 +406,7 @@ def ground_risk_group(
     if not valid_indices:
         return {}
 
-    messages = render_prompt("ground_group", {"passages": passages, "risks": risks})
+    messages = render_prompt("ground_group", {"passages": passages, "risks": risks, "system_scope": system_scope})
 
     t0 = time.time()
     outcome = client.for_stage("expansion_grounding").complete(

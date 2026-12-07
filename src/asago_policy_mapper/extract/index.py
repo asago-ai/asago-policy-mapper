@@ -517,13 +517,14 @@ def _rescue_and_merge_scores(
 class _SyntheticRisk:
     """Minimal stand-in with the same attributes RiskIndex reads."""
 
-    def __init__(self, *, id, name, description, concern, isPartOf, isDefinedByTaxonomy):
+    def __init__(self, *, id, name, description, concern, isPartOf, isDefinedByTaxonomy, risk_type):
         self.id = id
         self.name = name
         self.description = description
         self.concern = concern
         self.isPartOf = isPartOf
         self.isDefinedByTaxonomy = isDefinedByTaxonomy
+        self.risk_type = risk_type
 
 
 def _make_synthetic_parent(parent_id, variants) -> _SyntheticRisk:
@@ -545,6 +546,7 @@ def _make_synthetic_parent(parent_id, variants) -> _SyntheticRisk:
         concern=getattr(first, "concern", "") or "",
         isPartOf=getattr(first, "isPartOf", "") or "",
         isDefinedByTaxonomy=getattr(first, "isDefinedByTaxonomy", "") or "",
+        risk_type=getattr(first, "risk_type", None),
     )
 
 
@@ -690,6 +692,7 @@ class RiskIndex:
                 "description": r.description or "",
                 "concern": getattr(r, "concern", "") or "",
                 "taxonomy": getattr(r, "isDefinedByTaxonomy", "") or "",
+                "risk_type": getattr(r, "risk_type", None) or None,
             }
 
         bm25_corpus = []
@@ -781,6 +784,7 @@ class RiskIndex:
                     risk_id=rid,
                     risk_name=meta["name"],
                     risk_description=meta["description"],
+                    risk_type=meta["risk_type"],
                     bm25_rank=rank + 1,
                 )
             )
@@ -807,6 +811,7 @@ class RiskIndex:
                     risk_id=rid,
                     risk_name=meta["name"],
                     risk_description=meta["description"],
+                    risk_type=meta["risk_type"],
                     embedding_distance=float(1.0 - similarities[idx]),
                 )
             )
@@ -835,6 +840,7 @@ class RiskIndex:
                     risk_id=rid,
                     risk_name=meta["name"],
                     risk_description=meta["description"],
+                    risk_type=meta["risk_type"],
                     cross_encoder_score=float(scores[idx]),
                     embedding_distance=0.0,
                     rerank_source="colbert",

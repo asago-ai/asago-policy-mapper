@@ -390,4 +390,5 @@ def test_group_for_grounding_lookup_contains_correct_fields():
         "risk_id": "R-002",
         "risk_name": "Risk Two",
         "risk_description": "Desc two",
+        "risk_type": None,
     }

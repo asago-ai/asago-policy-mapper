@@ -64,6 +64,7 @@ from asago_policy_mapper.extract.retrieve import (
 from asago_policy_mapper.extract.retrieve import (
     PipelineInvariantError as PipelineInvariantError,
 )
+from asago_policy_mapper.extract.scope import ScopeRequest, SystemScope, filter_risks_by_scope, resolve_scope
 from asago_policy_mapper.llm import LLMConfig, StructuredOutputMode
 
 logger = logging.getLogger(__name__)
@@ -93,29 +94,6 @@ def timed(timing, key):
         yield
     finally:
         timing[key] = (time.time() - t0) * 1000
-
-
-_AGENTIC_PHRASES = {
-    "agentic",
-    "ai agent",
-    "ai agents",
-    "autonomous agent",
-    "autonomous agents",
-    "agent framework",
-    "tool-calling",
-    "tool calling",
-    "function calling",
-    "agentic ai",
-    "agentic system",
-    "agentic systems",
-    "multi-agent",
-    "multiagent",
-}
-
-
-def _document_discusses_agents(texts: list[str]) -> bool:
-    combined = " ".join(texts).lower()
-    return any(phrase in combined for phrase in _AGENTIC_PHRASES)
 
 
 def _judge_one(
@@ -164,6 +142,7 @@ def _ground_one(
     max_batch_size=0,
     context_text="",
     context_source_windows=None,
+    system_scope=None,
 ):
     chunk = chunks[cr.chunk_index]
     text = _stage_context_value(context_text, chunk)
@@ -182,6 +161,7 @@ def _ground_one(
             records=records,
             max_batch_size=max_batch_size,
             source_windows=source_windows,
+            system_scope=system_scope,
         )
         logger.info(
             "Grounding chunk %d/%d pass %d/%d: %d risks grounded",
@@ -275,6 +255,7 @@ def _run_grounding(
     grounding_batch_size=0,
     chunk_contexts=None,
     chunk_context_indices=None,
+    system_scope=None,
 ):
     all_matches = []
     all_filtered = []
@@ -308,6 +289,7 @@ def _run_grounding(
             grounding_batch_size,
             _stage_context(chunk_contexts, cr.chunk_index, chunks),
             _source_windows(cr.chunk_index),
+            system_scope,
         )
 
     for cr, grounded in parallel_map_with_calls(
@@ -679,7 +661,7 @@ def _build_found_risk_chunks(merged, chunk_results) -> dict[str, set[int]]:
     return found_risk_chunks
 
 
-def _ground_expansion_group(group, chunks, documents, client, config, records):
+def _ground_expansion_group(group, chunks, documents, client, config, records, system_scope=None):
     """Ground one expansion group once against the group's chunk set."""
     return ground_risk_group(
         chunks=chunks,
@@ -689,10 +671,11 @@ def _ground_expansion_group(group, chunks, documents, client, config, records):
         model=config.model,
         document=str(documents[0]) if documents else "",
         records=records,
+        system_scope=system_scope,
     )
 
 
-def _ground_expansion_group_multi(group, chunks, documents, client, config, records, passes):
+def _ground_expansion_group_multi(group, chunks, documents, client, config, records, passes, system_scope=None):
     """Ground one group across several passes; the first pass wins per risk id.
 
     A risk grounded by an earlier pass keeps its evidence and confidence even
@@ -700,7 +683,7 @@ def _ground_expansion_group_multi(group, chunks, documents, client, config, reco
     """
     merged_results: dict[str, tuple[list[EvidenceSpan], str]] = {}
     for _ in range(passes):
-        grounded = _ground_expansion_group(group, chunks, documents, client, config, records)
+        grounded = _ground_expansion_group(group, chunks, documents, client, config, records, system_scope)
         for rid, (evidence, confidence) in grounded.items():
             if rid not in merged_results:
                 merged_results[rid] = (evidence, confidence)
@@ -730,7 +713,17 @@ def _build_expansion_matches(grounded, index, risk_lookup) -> list[RiskMatch]:
 
 
 def _ground_expansion_groups(
-    groups, chunks, documents, index, client, config, max_workers, call_collector, expansion_passes, risk_lookup
+    groups,
+    chunks,
+    documents,
+    index,
+    client,
+    config,
+    max_workers,
+    call_collector,
+    expansion_passes,
+    risk_lookup,
+    system_scope=None,
 ) -> tuple[list[RiskMatch], int]:
     """Ground all expansion groups concurrently.
 
@@ -749,8 +742,9 @@ def _ground_expansion_groups(
                 config,
                 records,
                 expansion_passes,
+                system_scope,
             )
-        return _ground_expansion_group(group, chunks, documents, client, config, records)
+        return _ground_expansion_group(group, chunks, documents, client, config, records, system_scope)
 
     expansion_matches: list[RiskMatch] = []
     expanded_grounded = 0
@@ -766,12 +760,16 @@ def _ground_expansion_groups(
     return expansion_matches, expanded_grounded
 
 
-def _index_risk_catalog(risks) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+def _index_risk_catalog(risks) -> tuple[dict[str, dict[str, str | None]], dict[str, str]]:
     """Build ``risk_lookup`` and ``risk_to_parent`` maps from a risk catalog."""
-    risk_lookup: dict[str, dict[str, str]] = {}
+    risk_lookup: dict[str, dict[str, str | None]] = {}
     risk_to_parent: dict[str, str] = {}
     for r in risks:
-        risk_lookup[r.id] = {"name": r.name or "", "description": r.description or ""}
+        risk_lookup[r.id] = {
+            "name": r.name or "",
+            "description": r.description or "",
+            "risk_type": getattr(r, "risk_type", None) or None,
+        }
         parent = getattr(r, "isPartOf", "") or ""
         if parent:
             risk_to_parent[r.id] = parent
@@ -826,6 +824,7 @@ def _run_expansion(
     chunk_contexts=None,
     prefilter_drops: list[FilteredCandidate] | None = None,
     chunk_context_indices=None,
+    system_scope=None,
 ) -> tuple[list[RiskMatch], dict, list[RemovedVariantGroup]]:
     stats = {"expanded_candidates": 0, "expanded_grounded": 0, "expansion_groups": 0}
     dropped_ids, parent_members = _prefilter_dropped_catalog(prefilter_drops or (), variant_map)
@@ -845,7 +844,17 @@ def _run_expansion(
     )
 
     expansion_matches, stats["expanded_grounded"] = _ground_expansion_groups(
-        groups, chunks, documents, index, client, config, max_workers, call_collector, expansion_passes, risk_lookup
+        groups,
+        chunks,
+        documents,
+        index,
+        client,
+        config,
+        max_workers,
+        call_collector,
+        expansion_passes,
+        risk_lookup,
+        system_scope,
     )
     _record_reentry_grounded(stats, dropped_ids, expansion_matches)
 
@@ -911,21 +920,6 @@ def _run_causal_synthesis(merged, chunks, client, config, max_workers, call_coll
                 patch["causal_provenance"] = {**m.causal_provenance, **marks}
         updated.append(m.model_copy(update=patch))
     return updated
-
-
-def _filter_agentic_risks(risks, parsed):
-    """Drop agentic risks when no document mentions agent terminology."""
-    if _document_discusses_agents([p.content for p in parsed]):
-        return risks
-    original_count = len(risks)
-    risks = [r for r in risks if getattr(r, "risk_type", None) != "agentic"]
-    filtered = original_count - len(risks)
-    if filtered:
-        logger.info(
-            "Filtered %d agentic risks (no agent terminology in documents)",
-            filtered,
-        )
-    return risks
 
 
 def _build_risk_index(risks, retrieval) -> RiskIndex:
@@ -1020,6 +1014,7 @@ class _RunContext:
     plan: RunPlan
     call_collector: list[LLMCallRecord]
     timing: dict[str, float]
+    system_scope: SystemScope
 
 
 def _retrieve_chunk_result(chunks, i, index, retrieval, plan: RunPlan) -> ChunkResult:
@@ -1113,6 +1108,7 @@ def _run_matches_stage(chunk_results, ctx: _RunContext) -> tuple[list[RiskMatch]
                 grounding_batch_size=ctx.retrieval.grounding_batch_size,
                 chunk_contexts=ctx.chunk_contexts,
                 chunk_context_indices=ctx.chunk_context_indices,
+                system_scope=ctx.system_scope.scope,
             )
     return all_matches, all_filtered, grounding_filtered
 
@@ -1160,6 +1156,7 @@ def _build_result_metadata(
     client=None,
     prefilter=None,
     plan: RunPlan | None = None,
+    system_scope: SystemScope | None = None,
 ) -> dict:
     """Assemble the run metadata recorded alongside the extraction result."""
     if plan is None:
@@ -1172,6 +1169,8 @@ def _build_result_metadata(
         "expansion_stats": expansion_stats,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+    if system_scope is not None:
+        metadata["system_scope"] = system_scope.model_dump()
     if plan.prefilter and prefilter is not None:
         metadata["prefilter"] = prefilter_metadata(prefilter)
     mode = getattr(client, "mode", None)
@@ -1229,6 +1228,7 @@ def _run_expansion_stage(
                 chunk_contexts=ctx.chunk_contexts,
                 prefilter_drops=prefilter_drops,
                 chunk_context_indices=ctx.chunk_context_indices,
+                system_scope=ctx.system_scope.scope,
             )
             return merged, expansion_stats, removed
     return merged, _EMPTY_EXPANSION_STATS.copy(), []
@@ -1285,12 +1285,12 @@ def _parse_and_chunk(documents, ocr, retrieval, timing) -> tuple | None:
 
 
 def _resolve_and_verify_plan(
-    retrieval: RetrievalConfig, prefilter: GroundingPrefilter | None, plan: RunPlan | None
+    retrieval: RetrievalConfig, prefilter: GroundingPrefilter | None, plan: RunPlan | None, scope: ScopeRequest
 ) -> RunPlan:
     if prefilter is not None and retrieval.no_grounding:
         raise ValueError("prefilter requires grounding; it filters what grounding sees, so --no-grounding refuses it")
     validate_rrf_min_score(retrieval.rrf_min_score)
-    derived = resolve_plan(retrieval, prefilter=prefilter is not None, explicit=frozenset())
+    derived = resolve_plan(retrieval, prefilter=prefilter is not None, explicit=frozenset(), scope=scope)
     if plan is None:
         return derived
     # Warnings depend on CLI-explicit flags and sit outside structural equality.
@@ -1308,18 +1308,28 @@ def _prepare_extraction_inputs(
     risks: list,
     retrieval: RetrievalConfig,
     timing: dict[str, float],
+    *,
+    plan: RunPlan,
+    client,
+    config: LLMConfig,
+    call_collector: list[LLMCallRecord],
 ):
     prepared = _parse_and_chunk(documents, ocr, retrieval, timing)
     if prepared is None:
         return None
-    parsed, chunks, chunk_contexts, chunk_context_indices = prepared
-    filtered_risks = _filter_agentic_risks(risks, parsed)
+    _, chunks, chunk_contexts, chunk_context_indices = prepared
+    with timed(timing, "scope_ms"):
+        system_scope = resolve_scope(plan.scope, chunks, client, config.model, call_collector=call_collector)
+    logger.info("System scope: %s (%s)", system_scope.scope, system_scope.source)
+    filtered_risks = filter_risks_by_scope(risks, system_scope.scope)
+    if len(filtered_risks) != len(risks):
+        logger.info("Filtered %d agentic risks (system scope: general)", len(risks) - len(filtered_risks))
     with timed(timing, "index_ms"):
         if not filtered_risks:
             logger.error("No risks loaded from Nexus")
             return None
         index = _build_risk_index(filtered_risks, retrieval)
-    return chunks, chunk_contexts, chunk_context_indices, filtered_risks, index
+    return chunks, chunk_contexts, chunk_context_indices, filtered_risks, index, system_scope
 
 
 def _run_retrieval_and_judge(ctx: _RunContext) -> tuple[list[ChunkResult], list, set[int]]:
@@ -1378,17 +1388,22 @@ def run_extraction(
     ocr: bool = False,
     prefilter: GroundingPrefilter | None = None,
     plan: RunPlan | None = None,
+    scope: ScopeRequest | None = None,
 ) -> ExtractionResult:
     retrieval = retrieval or RetrievalConfig()
-    plan = _resolve_and_verify_plan(retrieval, prefilter, plan)
+    if scope is None:
+        scope = plan.scope if plan is not None else "auto"
+    plan = _resolve_and_verify_plan(retrieval, prefilter, plan, scope)
     timing: dict[str, float] = {}
 
-    inputs = _prepare_extraction_inputs(documents, ocr, risks, retrieval, timing)
+    call_collector: list[LLMCallRecord] = []
+    inputs = _prepare_extraction_inputs(
+        documents, ocr, risks, retrieval, timing, plan=plan, client=client, config=config, call_collector=call_collector
+    )
     if inputs is None:
         return _empty_result(documents, _empty_result_metadata(retrieval, prefilter, plan))
-    chunks, chunk_contexts, chunk_context_indices, risks, index = inputs
+    chunks, chunk_contexts, chunk_context_indices, risks, index, system_scope = inputs
 
-    call_collector: list[LLMCallRecord] = []
     ctx = _RunContext(
         chunks=chunks,
         chunk_contexts=chunk_contexts,
@@ -1401,6 +1416,7 @@ def run_extraction(
         plan=plan,
         call_collector=call_collector,
         timing=timing,
+        system_scope=system_scope,
     )
     chunk_results, query_results, fallback_chunk_indices = _run_retrieval_and_judge(ctx)
     grounding_inputs, prefilter_drops, decision_calls, prefilter_dropped = _run_prefilter_if_active(
@@ -1447,7 +1463,15 @@ def run_extraction(
         source_documents=[str(d) for d in documents],
         retrieval_stats=total_stats,
         metadata=_build_result_metadata(
-            config, retrieval, expansion_stats, query_results, fallback_chunk_indices, client, prefilter, plan
+            config,
+            retrieval,
+            expansion_stats,
+            query_results,
+            fallback_chunk_indices,
+            client,
+            prefilter,
+            plan,
+            system_scope=system_scope,
         ),
         chunks=chunk_summaries,
         llm_calls=call_collector,

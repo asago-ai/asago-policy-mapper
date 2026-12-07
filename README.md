@@ -45,7 +45,7 @@ The service parses and chunks input documents, then uses hybrid retrieval (keywo
 flowchart LR
     docs@{ shape: doc, label: "Documents" } --> parse[Parse]
     parse --> chunk[Chunk]
-    chunk --> filter[Filter\nagentic]
+    chunk --> filter[Scope\nclassify]
     filter --> index[Index]
     chunk --> qgen@{ shape: st-rect, label: "Query gen" }
     qgen --> retrieve[Retrieve]
@@ -65,7 +65,7 @@ flowchart LR
 
 1. **Parse** — Docling converts PDF/DOCX/HTML to markdown
 2. **Chunk** — Split into ~512-token chunks with page/section metadata
-3. **Filter agentic risks** — If the document does not contain agent-related terminology, agentic risks are removed from the catalogue before indexing
+3. **Classify scope** — One LLM call over the document outline and opening text decides whether the policy governs an agentic system (tool or API calls, record or backend actions, delegation) or a general one; an explicit exclusion such as "autonomous agents are out of scope" counts as general. For a general scope, agentic risks (`risk_type == "agentic"`) are removed from the catalogue before indexing. The verdict (`scope`, `source`, `rationale`, `evidence_quote`) is recorded in `metadata["system_scope"]` and passed to grounding, whose prompt tags agentic candidates and tells the model to ground an agentic risk only when the passage governs tools or actions. `--scope agentic|general` overrides the classifier (`source: cli_override`). If the classifier fails or no LLM client exists, agentic risks are kept (`source: fallback`)
 4. **Index** — Build BM25 + bi-encoder + cross-encoder index over Nexus risks. Variant risks (IDs containing `---`) are collapsed into synthetic parent entries for indexing.
 5. **Query gen** *(optional, on by default)* — LLM generates 1-3 search queries per section group in risk-taxonomy vocabulary (parallel; disable with `--no-query-gen`)
 6. **Retrieve** — Hybrid search using generated queries (or, with `--no-query-gen`, per-chunk BM25 + semantic search with RRF fusion and cross-encoder reranking)

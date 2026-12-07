@@ -21,6 +21,7 @@ class ExpandedRisk:
     risk_name: str
     risk_description: str
     source_risk_id: str
+    risk_type: str | None = None
 
 
 @dataclass
@@ -133,6 +134,7 @@ def expand_with_siblings(
             risk_name=info.get("name", ""),
             risk_description=info.get("description", ""),
             source_risk_id=source,
+            risk_type=info.get("risk_type"),
         )
         for rid, source in expanded_ids.items()
         if (info := risk_lookup.get(rid))
@@ -185,6 +187,7 @@ def group_for_grounding(
                     "risk_id": er.risk_id,
                     "risk_name": er.risk_name,
                     "risk_description": er.risk_description,
+                    "risk_type": er.risk_type,
                 }
                 for er in batch
             }

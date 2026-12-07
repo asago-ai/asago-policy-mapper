@@ -33,6 +33,7 @@ class ScoredCandidate(BaseModel):
     embedding_distance: float = 0.0
     cross_encoder_score: float = 0.0
     rrf_score: float = 0.0
+    risk_type: str | None = None
     rerank_source: Literal["cross_encoder", "colbert"] | None = None
     rerank_unscored: bool = False
     accepted_by: ACCEPTED_BY | None = None
@@ -206,7 +207,7 @@ class DecisionLog(BaseModel):
 
 class LLMCallRecord(BaseModel):
     call_id: str
-    stage: Literal["judge", "grounding", "variant_grounding", "causal_synthesis", "query_gen"]
+    stage: Literal["judge", "grounding", "variant_grounding", "causal_synthesis", "query_gen", "scope"]
     chunk_index: int = -1
     risk_ids: list[str]
     messages: list[dict]
