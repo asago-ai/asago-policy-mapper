@@ -12,8 +12,8 @@ This software takes raw, unstructured policy documents and produces a **risk lan
 
 - **Risk identification** — Identifies Nexus risk IDs (e.g., `atlas-hallucination`, `air-2024-0042`, `nist-ms-2.5`) directly from policy text
 - **Cross-taxonomy mapping** — A static SSSOM mapping (`src/asago_policy_mapper/data/risk_to_category.sssom.tsv`) maps extracted risks to category-level taxonomies (NIST AI RMF, OWASP Top 10 LLM, OWASP ASI, AILuminate)
-- **Evidence grounding** — Each identified risk is grounded to specific passages in the source document, providing traceability from risk to policy text
-- **Confidence scoring** — Each risk mapping includes a confidence score, enabling human review of uncertain mappings
+- **Evidence grounding** — Each identified risk is grounded to specific passages in the source document, providing traceability from risk to policy text. Every evidence quote is verified against the source chunks that made up the grounding context: `verification` marks it `verified` (exact match), `normalized` (match after Unicode/whitespace normalization) or `not_found`, `found_chunk_index` records where the quote really is (`chunk_index` still names the chunk whose context was used; group-grounded quotes that match no chunk carry `chunk_index: null`), and `text_length` records the quote's length in characters. Verification compares each quote against one chunk window at a time — a quote that straddles a chunk boundary (its text never appears contiguously within a single chunk) is labelled `not_found` even though both halves exist in adjacent chunks, because joining chunks across a boundary could match text the model never saw contiguously
+- **Confidence scoring** — Each risk mapping carries the score that selected it and a `confidence_source` label (`cross_encoder`, `colbert`, `rrf`, or `none`); null confidence means no score was calculated for that candidate, so human review can target genuinely unscored mappings
 
 ### Example
 
@@ -59,7 +59,7 @@ flowchart LR
     vg --> merge[Merge]
     merge --> expand@{ shape: st-rect, label: "Expand" }
     expand --> causal@{ shape: st-rect, label: "Causal\nsynthesis" }
-    expand -.->|--no-causal-synthesis| miti
+    expand -.->|--no-causal-synthesis or --no-grounding| miti
     causal -.->|CLI post‑processing| miti[Mitigations]
 ```
 
@@ -70,12 +70,12 @@ flowchart LR
 5. **Query gen** *(optional, on by default)* — LLM generates 1-3 search queries per section group in risk-taxonomy vocabulary (parallel; disable with `--no-query-gen`)
 6. **Retrieve** — Hybrid search using generated queries (or, with `--no-query-gen`, per-chunk BM25 + semantic search with RRF fusion and cross-encoder reranking)
 7. **Judge** — LLM judges borderline candidates (parallel; only applies to fallback chunks in query-gen mode, since query-gen chunks bypass borderline classification)
-8. **Ground** — LLM extracts evidence passages and confidence (parallel, multi-pass)
+8. **Ground** — LLM extracts evidence passages and confidence (parallel, multi-pass); each quote is then verified against the same-document chunks behind the context sent to the model
 9. **Variant ground** — For collapsed parent risks that survived grounding, a specialized LLM call selects only the specifically evidenced variant sub-types
 10. **Merge** — Deduplicate across chunks, keep top-3 evidence spans
 11. **Expand** — Sibling expansion: found risks are expanded to parent siblings + cross-taxonomy mappings, then grounded against relevant document chunks (parallel)
-12. **Causal synthesis** — LLM synthesizes threat-source → threat → vulnerability → consequence → impact chains per matched risk (parallel; disable with `--no-causal-synthesis`)
-13. **Mitigations** — CLI post-processing: enriches results with mitigation actions and risk cross-maps from Nexus (not part of the extraction pipeline)
+12. **Causal synthesis** — LLM synthesizes threat-source → threat → vulnerability → consequence → impact chains per matched risk (parallel; disable with `--no-causal-synthesis`; `--no-grounding` skips it too, since an ungrounded match carries no evidence to synthesize from). Each risk records why synthesis produced no chain (`causal_status`: `no_evidence`, `empty_answer`, `validation_exhausted`, or a `disabled_*` value naming the skip reason), and each causal field records whether the LLM generated it or the built-in tables supplied it (`causal_provenance`)
+13. **Mitigations** — CLI post-processing: enriches results with mitigation actions and risk cross-maps from Nexus (not part of the extraction pipeline). Fills causal fields the synthesis left empty from the static YAML tables, marking them `catalog` in `causal_provenance`, with the catalog entry's risk ID
 
 ### Two-Tier Evaluation
 
@@ -171,6 +171,8 @@ Pass a **model name** to run locally (downloaded on first use), or a **URL** to 
 If the model name differs from what can be derived from the endpoint URL (e.g. the hostname prefix), use `--bi-encoder-model-name` and `--cross-encoder-model-name` to set it explicitly. A bare IP host derives a meaningless name (the first octet), so always set the name for those endpoints.
 
 `--cross-encoder-type` selects the remote reranker API: `score` (default, POSTs `{text_1, text_2}` to `/v1/score`), `rerank` (POSTs `{model, query, documents}` to `/v1/rerank`, as served by vLLM for Qwen3-Reranker), or `generative` (logprob scoring through `/v1/completions`). The `rerank` type raises on HTTP errors and on responses that omit a document, so a failing reranker never produces silent zero scores. Extraction metadata records `cross_encoder_type` and `cross_encoder_model_name`.
+
+When the `generative` reranker returns neither a "yes" nor a "no" probability for a candidate, that candidate counts as unscored rather than receiving a made-up 0.5 score. Unscored candidates join the chunk's borderline list—capped at `--top-n-judge` per chunk, like other borderline candidates—and go to the judge; with `--no-judge` they are auto-promoted like other borderline candidates, and serialize with `confidence: null` ("not calculated"), never 0.0. The rider cap is independent of the scored borderline selection, not a share of it: unscored riders add up to `--top-n-judge` more judge candidates on top of the scored borderline ones, so a chunk's combined judge batch can reach twice `--top-n-judge` in rank mode (and threshold mode sends every scored candidate between the thresholds to the judge, with riders on top). Each chunk's summary reports how many candidates were unscored as `rerank_unscored`. A rerank call that leaves a majority of its candidates unscored raises a `RuntimeError`: that means the reranker is broken, not chatty.
 
 Reusable, secret-free environment templates are provided for the recommended GPU configuration and the OpenAI cloud configuration:
 
@@ -283,6 +285,10 @@ The result metadata also carries `metadata.run_plan`: the requested retrieval se
 
 `--prefilter-profile PATH` (env var `POLICY_MAPPER_PREFILTER_PROFILE`) turns on the opt-in pre-grounding filter. The profile is a YAML mapping of the HTTP probability endpoint's fields (`base_url`, `model`, `api_key_env`, `timeout_s`, `max_batch`) plus `threshold`; the API key itself is read from the environment variable named by `api_key_env`, never from the profile. `base_url` must be an http(s) URL with a host, `timeout_s` must be greater than 0, and an offsite endpoint whose `api_key_env` variable is unset fails at load. The filter runs once per chunk over the accepted candidates after the judge, using exactly the grounding context, and drops candidates whose grounding probability is at or below the threshold; timeouts, invalid answers and assessor exceptions keep the candidate (fail-open). It requires grounding (it is refused with `--no-grounding`) and the `decision` extra. With the filter on, the result carries `decision_calls` (the exact request bodies, without credentials, and the decision log for each chunk; a request the assessor built for the record instead of sending — a replayed run, or a chunk where the assessor failed before sending — has the call record's `synthesized` field set to true, so the body itself stays exactly the request data) and drops in `grounding_filtered_candidates` with `dropped_by: "prefilter"`, their score and the rule's reason; `retrieval_stats.prefilter_dropped` counts them, and `retrieval_stats.grounding_filtered` counts only candidates grounding itself rejected (the two never overlap); `metadata.prefilter` records the assessor, rule, threshold, endpoint host, offsite flag and fields sent. A run with no documents or an empty risk catalog short-circuits before the filter stage and carries none of these fields; a filter-on run with nothing to assess carries `decision_calls` as an empty list and `prefilter_ran: true`, the same presence convention `retrieval_stats.prefilter_dropped` uses. Expansion is not blacklisted: `expansion_stats.prefilter_reentered` counts dropped catalog ids expansion proposes again, `prefilter_reentered_grounded` those that then grounded, and `prefilter_reentered_parents` dropped synthetic parents (a dropped parent counts as its member variant ids). With the filter off, none of these fields appear and the output is unchanged. `--no-prefilter` turns the filter off, overriding both `POLICY_MAPPER_PREFILTER_PROFILE` and `--prefilter-profile`.
 
+For Jev-protocol (System One Noul) endpoints — TypeSafe's hosted API or any self-hosted Jev-compatible server — `asago_policy_mapper.assessors.jev` provides `JevProbabilityAssessor` over `ProbabilityEndpoint`, translating `{context, cases}` onto `POST /v1/systemone` (chunk context as `state`, one Noul question per case keyed by risk id, and `answers[qid].noul` read back as the score). Like `http`, `provider: jev` requires explicit `base_url`, `model`, and `api_key_env` (for TypeSafe's hosted endpoint, set `base_url: https://api.typesafe.ai`, `model: jev-latest`, `api_key_env: POLICY_MAPPER_JEV_API_KEY`); the key travels in the `Authorization: Bearer` header only, never in a request body or a log. A 200 response carrying an `error` object instead of `answers` marks every case as an error with the error text in the detail; ids in the answers that were not asked are recorded in `unmatched_ids` with the credential redacted, and the mapping declares its `fields_sent` (chunk context, question, criterion, risk name, risk description) so `metadata.prefilter` reports the actual exchange.
+
+Each risk records how it was accepted (`accepted_by`: `rank`, `threshold`, `rrf`, `query_gen`, `llm_judge`, `auto_promoted`, or `expansion`), where its confidence came from (`confidence_source`: `cross_encoder`, `colbert`, `rrf`, or `none`), and why its causal chain is missing when it is (`causal_status`: `no_evidence`, `empty_answer`, `validation_exhausted`, or a `disabled_*` value naming the skip reason — synthesis off, no client, or no grounding, which wins over the synthesis flag). RRF values are ranking scores, not calibrated confidences; null confidence means the score was never calculated for that candidate. Each causal field carries a `causal_provenance` object (`{"source": "generated"}` from LLM synthesis or `{"source": "catalog", "risk_id": ...}` from the built-in tables, the ID naming the table entry used); a field with no entry was supplied by neither.
+
 ### Evaluate against ground truth
 
 ```bash
@@ -346,6 +352,22 @@ uv run asago-policy-mapper extract policy.pdf -o output/ \
 uv run asago-policy-mapper extract policy.pdf -o output/ \
   --prefilter-profile prefilter.yaml \
   --base-url <url> --model <model>
+
+# Jev (TypeSafe System One) prefilter: construct the mapping in Python and
+# pass it as the assessor. --prefilter-profile stays generic (it always
+# builds the {context, items} HTTP assessor); the Jev classes translate
+# onto POST /v1/systemone. The API key is read from the env var named by
+# api_key_env (default POLICY_MAPPER_JEV_API_KEY) at runtime, never from
+# code or a profile:
+#
+#   from asago_policy_mapper.assessors.http_probability import ProbabilityEndpoint
+#   from asago_policy_mapper.assessors.jev import JevProbabilityAssessor
+#   from asago_policy_mapper.extract.pipeline import GroundingPrefilter
+#   from asago_policy_mapper.screening import DropThreshold
+#
+#   endpoint = ProbabilityEndpoint(base_url="https://api.typesafe.ai", model="jev-latest", api_key_env="POLICY_MAPPER_JEV_API_KEY")
+#   assessor = JevProbabilityAssessor(endpoint)
+#   prefilter = GroundingPrefilter(assessor=assessor, rule=DropThreshold(assessor, threshold=0.10))
 
 # Rebuild mitigation index (after data file changes)
 python scripts/build_mitigation_index.py
