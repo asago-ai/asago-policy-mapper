@@ -135,7 +135,7 @@ def _prefilter_drop_record(
         risk_id=candidate.risk_id,
         risk_name=candidate.risk_name,
         taxonomy=taxonomy,
-        cross_encoder_score=candidate.cross_encoder_score,
+        cross_encoder_score=candidate.cross_encoder_score if candidate.rerank_source is not None else None,
         rrf_score=candidate.rrf_score,
         bm25_rank=candidate.bm25_rank,
         accepted_by=accepted_by,
@@ -196,12 +196,7 @@ def _partition_prefilter_candidates(
             assessment.answers.get(candidate.risk_id, ()),
             index.get_taxonomy(candidate.risk_id),
             cr.chunk_index,
-            determine_accepted_by(
-                candidate,
-                borderline_judged=cr.borderline_judged,
-                use_cross_encoder=retrieval.use_cross_encoder,
-                no_judge=retrieval.no_judge,
-            ),
+            determine_accepted_by(candidate),
         )
         for candidate in cr.accepted
         if candidate.risk_id not in keep_ids
