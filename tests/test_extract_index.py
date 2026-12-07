@@ -8,12 +8,14 @@ from asago_policy_mapper.extract.index import (
     RiskIndex,
     _is_remote,
     _make_score_normalizer,
+    _mark_unscored,
     _parse_remote_url,
+    _partition_scored,
     _RemoteBiEncoder,
     _RemoteCrossEncoder,
     _rerank_pairs,
     _rrf_fuse,
-    _scored_candidates,
+    _select_scored,
 )
 from asago_policy_mapper.extract.models import ScoredCandidate
 
@@ -262,21 +264,28 @@ def test_rerank_pairs_nli_models_statement_second():
     assert pairs == [("chunk text", "This text discusses R-001")]
 
 
-def test_scored_candidates_sorts_and_attaches_scores():
+def test_select_scored_sorts_and_attaches_scores():
     candidates = [_sc("R-001"), _sc("R-002"), _sc("R-003")]
-    scored = _scored_candidates(candidates, np.array([0.1, 0.9, 0.5]), top_k=2)
+    finite, unscored = _partition_scored(candidates, np.array([0.1, 0.9, 0.5]))
+    assert unscored == []
+    scored = _select_scored(finite, top_k=2)
     assert [c.risk_id for c in scored] == ["R-002", "R-003"]
     assert [c.cross_encoder_score for c in scored] == [0.9, 0.5]
+    assert all(c.rerank_source == "cross_encoder" and not c.rerank_unscored for c in scored)
 
 
-def test_scored_candidates_skips_invalid_scores(caplog):
+def test_partition_scored_separates_nonfinite_and_marks_unscored(caplog):
     candidates = [_sc("R-001"), _sc("R-002")]
     with caplog.at_level("WARNING", logger="asago_policy_mapper.extract.index"):
-        scored = _scored_candidates(candidates, np.array([np.nan, 0.4]), top_k=2)
-    assert [c.risk_id for c in scored] == ["R-002"]
-    assert scored[0].cross_encoder_score == 0.4
-    # The exact rendered message: the skip is diagnosable from the log.
-    assert [record.getMessage() for record in caplog.records] == ["Skipping candidate R-001 with invalid score"]
+        finite, unscored = _partition_scored(candidates, np.array([np.nan, 0.4]))
+    assert [c.risk_id for c, _ in finite] == ["R-002"]
+    marked = _mark_unscored(unscored)
+    assert len(marked) == 1
+    assert marked[0].risk_id == "R-001"
+    assert marked[0].rerank_unscored is True
+    assert marked[0].cross_encoder_score == 0.0
+    assert marked[0].rerank_source is None
+    assert [record.getMessage() for record in caplog.records] == ["Candidate R-001 unscored by reranker"]
 
 
 # --- _make_score_normalizer tests ---
