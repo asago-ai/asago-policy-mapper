@@ -94,6 +94,22 @@ def build_expansion_graph(risks: list) -> dict[str, set[str]]:
     return graph
 
 
+def _siblings_for(rid: str, expansion_graph: dict[str, set[str]]) -> set[str]:
+    siblings = expansion_graph.get(rid, set())
+    if not siblings and "---" in rid:
+        return expansion_graph.get(rid.rsplit("---", 1)[0], set())
+    return siblings
+
+
+def _collect_expanded_ids(already_found: set[str], expansion_graph: dict[str, set[str]]) -> dict[str, str]:
+    expanded_ids: dict[str, str] = {}
+    for rid in sorted(already_found):
+        for sibling in _siblings_for(rid, expansion_graph):
+            if sibling not in already_found and sibling not in expanded_ids:
+                expanded_ids[sibling] = rid
+    return expanded_ids
+
+
 def expand_with_siblings(
     merged_risk_ids: set[str],
     expansion_graph: dict[str, set[str]],
@@ -102,38 +118,26 @@ def expand_with_siblings(
     """Expand merged risk IDs to include siblings not already found.
 
     Returns ExpandedRisk entries for risks that are in the expansion set
-    of any found risk but weren't found by retrieval themselves.
+    of any found risk but weren't found by retrieval themselves. A shared
+    sibling (reachable from several found risks) is attributed to the
+    first found risk in sorted order, so the attribution — and the
+    grounding groups it feeds — does not vary with PYTHONHASHSEED across
+    processes.
     """
     already_found = {rid.split(" ")[0].strip() for rid in merged_risk_ids}
-    expanded_ids: dict[str, str] = {}
+    expanded_ids = _collect_expanded_ids(already_found, expansion_graph)
 
-    for rid in already_found:
-        siblings = expansion_graph.get(rid, set())
-        if not siblings and "---" in rid:
-            siblings = expansion_graph.get(rid.rsplit("---", 1)[0], set())
-        for sibling in siblings:
-            if sibling not in already_found and sibling not in expanded_ids:
-                expanded_ids[sibling] = rid
-
-    result = []
-    for rid, source in expanded_ids.items():
-        info = risk_lookup.get(rid)
-        if not info:
-            continue
-        result.append(
-            ExpandedRisk(
-                risk_id=rid,
-                risk_name=info.get("name", ""),
-                risk_description=info.get("description", ""),
-                source_risk_id=source,
-            )
+    result = [
+        ExpandedRisk(
+            risk_id=rid,
+            risk_name=info.get("name", ""),
+            risk_description=info.get("description", ""),
+            source_risk_id=source,
         )
-
-    logger.info(
-        "Expanded %d found risks → %d new sibling candidates",
-        len(already_found),
-        len(result),
-    )
+        for rid, source in expanded_ids.items()
+        if (info := risk_lookup.get(rid))
+    ]
+    logger.info("Expanded %d found risks → %d new sibling candidates", len(already_found), len(result))
     return result
 
 
