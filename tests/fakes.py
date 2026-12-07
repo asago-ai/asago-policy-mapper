@@ -52,6 +52,7 @@ def make_risk_match(
     risk_description: str = "d",
     taxonomy: str = "t",
     confidence: float | None = 0.9,
+    confidence_source: str | None = "cross_encoder",
     grounding_confidence: str = "high",
     accepted_by: str = "threshold",
     evidence: list[EvidenceSpan] | None = None,
@@ -65,6 +66,7 @@ def make_risk_match(
         risk_description=risk_description,
         taxonomy=taxonomy,
         confidence=confidence,
+        confidence_source=confidence_source,
         grounding_confidence=grounding_confidence,
         accepted_by=accepted_by,
         evidence=evidence if evidence is not None else [EvidenceSpan(text="text", document="doc.pdf", chunk_index=0)],
@@ -305,6 +307,8 @@ class StubIndex:
                             embedding_distance=c.embedding_distance,
                             cross_encoder_score=c.cross_encoder_score,
                             rrf_score=c.rrf_score,
+                            rerank_source=c.rerank_source,
+                            accepted_by=c.accepted_by,
                         )
                     )
             else:
