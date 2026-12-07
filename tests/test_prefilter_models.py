@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 
+import pytest
+from pydantic import TypeAdapter, ValidationError
+
 from asago_policy_mapper.extract.models import (
     DecisionCallRecord,
     DecisionItem,
@@ -12,6 +15,7 @@ from asago_policy_mapper.extract.models import (
     FilteredCandidate,
     RetrievalStats,
 )
+from asago_policy_mapper.extract.prefilter_config import PrefilterProfile
 
 
 def _result(**extra) -> ExtractionResult:
@@ -130,3 +134,28 @@ def test_decision_call_record_allows_null_decision_and_optional_responses():
         stage="prefilter", chunk_index=0, requests=[{}], responses=[{"usage": {"truncated": False}}], decision=None
     )
     assert json.loads(rec_with_resp.model_dump_json())["responses"] == [{"usage": {"truncated": False}}]
+
+
+@pytest.mark.parametrize(
+    ("provider", "base_url", "model", "key_env"),
+    [
+        ("openai", "https://openai.example.test", "gpt-6-luna", "POLICY_MAPPER_OPENAI_API_KEY"),
+        ("gemini", "https://gemini.example.test", "gemini-decision-1", "POLICY_MAPPER_GEMINI_API_KEY"),
+    ],
+)
+def test_decisions_providers_are_discriminated_and_require_explicit_fields(provider, base_url, model, key_env):
+    with pytest.raises(ValidationError):
+        TypeAdapter(PrefilterProfile).validate_python({"provider": provider})
+    profile = TypeAdapter(PrefilterProfile).validate_python(
+        {"provider": provider, "base_url": base_url, "model": model, "api_key_env": key_env}
+    )
+    assert (profile.provider, profile.base_url, profile.model, profile.api_key_env) == (
+        provider,
+        base_url,
+        model,
+        key_env,
+    )
+    with pytest.raises(ValidationError):
+        TypeAdapter(PrefilterProfile).validate_python(
+            {"provider": provider, "base_url": "ftp://x", "model": model, "api_key_env": key_env}
+        )

@@ -51,6 +51,10 @@ class ProbabilityEndpoint:
         return asdict(self)
 
 
+def _bearer_headers(api_key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {api_key}"}
+
+
 @dataclass(frozen=True)
 class HttpCodec:
     """Wire-format codec plugging provider specifics into ``HttpProbabilityAssessor``."""
@@ -61,6 +65,7 @@ class HttpCodec:
     batch_cases: Callable[[Sequence[DecisionCase], int], list[list[DecisionCase]]]
     encode_request: Callable[[Question, str, Sequence[DecisionCase], ProbabilityEndpoint], dict[str, Any]]
     decode_response: Callable[[object, Sequence[DecisionCase], str], tuple[dict[str, Answer], list[str]]]
+    auth_headers: Callable[[str], dict[str, str]] = _bearer_headers
 
 
 def _fixed_batches(cases: Sequence[DecisionCase], max_batch: int) -> list[list[DecisionCase]]:
@@ -214,7 +219,7 @@ class HttpProbabilityAssessor:
         return self._httpx.Client(**kwargs)
 
     def _headers(self, secret: str) -> dict[str, str]:
-        return {"Authorization": f"Bearer {secret}"} if secret else {}
+        return self._codec.auth_headers(secret) if secret else {}
 
     @staticmethod
     def _error_record(reason: str, status: int | None = None) -> dict[str, Any]:

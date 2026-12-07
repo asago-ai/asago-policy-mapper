@@ -1,11 +1,11 @@
-"""Pure Noul batching and answer-decoding helpers shared by Jev and Laya assessors."""
+"""Pure Noul batching and answer-decoding helpers shared by the Jev, Laya, OpenAI and Gemini assessors."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from asago_policy_mapper.assessors._common import as_float, mark_all
-from asago_policy_mapper.screening import Answer, DecisionCase, NoAnswer, ProbabilityAnswer
+from asago_policy_mapper.screening import Answer, DecisionCase, NoAnswer, ProbabilityAnswer, Question
 
 
 def unique_id_batches(cases: Sequence[DecisionCase], max_batch: int) -> list[list[DecisionCase]]:
@@ -30,6 +30,16 @@ def unique_id_batches(cases: Sequence[DecisionCase], max_batch: int) -> list[lis
     return batches
 
 
+def wire_key_map(cases: Sequence[DecisionCase]) -> dict[str, str]:
+    """Map provider-safe positional keys (``q0``, ``q1``, ...) to each case's risk id."""
+    return {f"q{i}": c.risk_id for i, c in enumerate(cases)}
+
+
+def risk_instructions(question: Question, case: DecisionCase) -> str:
+    """Render the one-string question text for a case: the criterion plus the risk under test."""
+    return f"{question.criterion}\n\nRisk: {case.name}\nDescription: {case.description}"
+
+
 def noul_probability(answer: object, *, normalize: Callable[[object], object] | None = None) -> float | None:
     """Extract a valid [0, 1] probability from one Noul answer dict, or None if invalid."""
     if not isinstance(answer, dict) or answer.get("type") != "noul":
@@ -44,17 +54,18 @@ def _decode_answers_map(
     answers: dict[object, object],
     cases: Sequence[DecisionCase],
     normalize: Callable[[object], object] | None,
+    key_to_risk_id: Mapping[str, str] | None,
 ) -> tuple[dict[str, Answer], list[str]]:
-    case_ids = frozenset(c.risk_id for c in cases)
+    lookup: Mapping[str, str] = key_to_risk_id if key_to_risk_id is not None else {c.risk_id: c.risk_id for c in cases}
     answers_out: dict[str, Answer] = {}
     unmatched: list[str] = []
     for qid, answer in answers.items():
-        if qid not in case_ids:
+        risk_id = lookup.get(qid) if isinstance(qid, str) else None
+        if risk_id is None:
             unmatched.append(str(qid))
             continue
-        assert isinstance(qid, str)
         number = noul_probability(answer, normalize=normalize)
-        answers_out[qid] = ProbabilityAnswer(number) if number is not None else NoAnswer("invalid")
+        answers_out[risk_id] = ProbabilityAnswer(number) if number is not None else NoAnswer("invalid")
     for case in cases:
         answers_out.setdefault(case.risk_id, NoAnswer("missing"))
     return answers_out, unmatched
@@ -66,6 +77,7 @@ def decode_noul_answers(
     *,
     error_detail: Callable[[object], str] | None = None,
     normalize: Callable[[object], object] | None = None,
+    key_to_risk_id: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Answer], list[str]]:
     """Decode a Noul response mapping ``{"answers": {qid: {"type": "noul", "noul": p}}}``."""
     if not isinstance(payload, dict):
@@ -77,4 +89,4 @@ def decode_noul_answers(
         return mark_all(cases, "missing"), []
     if not isinstance(answers, dict):
         return mark_all(cases, "invalid"), []
-    return _decode_answers_map(answers, cases, normalize)
+    return _decode_answers_map(answers, cases, normalize, key_to_risk_id)

@@ -77,6 +77,18 @@ class JevPrefilterProfile(_HttpProfileBase):
     provider: Literal["jev"] = "jev"
 
 
+class OpenAIPrefilterProfile(_HttpProfileBase):
+    """Validated YAML profile for an OpenAI Decisions prefilter endpoint."""
+
+    provider: Literal["openai"] = "openai"
+
+
+class GeminiPrefilterProfile(_HttpProfileBase):
+    """Validated YAML profile for a Gemini Decisions prefilter endpoint."""
+
+    provider: Literal["gemini"] = "gemini"
+
+
 class LayaPrefilterProfile(_ProfileBase):
     """Validated YAML profile for the local in-process Laya prefilter provider."""
 
@@ -86,7 +98,7 @@ class LayaPrefilterProfile(_ProfileBase):
 
 
 PrefilterProfile = Annotated[
-    HttpPrefilterProfile | JevPrefilterProfile | LayaPrefilterProfile,
+    HttpPrefilterProfile | JevPrefilterProfile | OpenAIPrefilterProfile | GeminiPrefilterProfile | LayaPrefilterProfile,
     Field(discriminator="provider"),
 ]
 _PROFILE_ADAPTER: TypeAdapter[PrefilterProfile] = TypeAdapter(PrefilterProfile)
@@ -135,6 +147,14 @@ def build_prefilter_assessor(
         from asago_policy_mapper.assessors.jev import JevProbabilityAssessor
 
         assessor_cls = JevProbabilityAssessor
+    elif isinstance(profile, OpenAIPrefilterProfile):
+        from asago_policy_mapper.assessors.openai_decisions import OpenAIDecisionsAssessor
+
+        assessor_cls = OpenAIDecisionsAssessor
+    elif isinstance(profile, GeminiPrefilterProfile):
+        from asago_policy_mapper.assessors.gemini_decisions import GeminiDecisionsAssessor
+
+        assessor_cls = GeminiDecisionsAssessor
     endpoint = ProbabilityEndpoint(
         base_url=profile.base_url,
         model=profile.model,
