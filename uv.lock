@@ -37,11 +37,10 @@ wheels = [
 
 [[package]]
 name = "ai-atlas-nexus"
-version = "1.2.5"
+version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "chardet" },
-    { name = "cymple" },
     { name = "datasets" },
     { name = "inflect" },
     { name = "isort" },
@@ -63,9 +62,9 @@ dependencies = [
     { name = "txtai" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/07/96eedef9cf2898bdabc2697a652eb4267dcf3165bc1e41e9591b161234d9/ai_atlas_nexus-1.2.5.tar.gz", hash = "sha256:e1394ab91e2971e1ff94bdd696d0f651d755739ac6d3e3051ea5e425a82f16a3", size = 587224, upload-time = "2026-08-31T18:21:52.869Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/25/77/c567b1908aa4ef0940fff5278de5091ee1f6a0cf39757c01f0f4ad2812f0/ai_atlas_nexus-2.0.0.tar.gz", hash = "sha256:6d16cf5d5a46f022c0f0a1d3994edede683f77247374bf00e5b744b886245469", size = 787366, upload-time = "2026-11-23T16:47:59.107Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/95/aa/67fb3a756df419edf1e38ef313bd2bc6d104160269c19a9320a7f8564890/ai_atlas_nexus-1.2.5-py3-none-any.whl", hash = "sha256:e65e42e70b49820762ca82cb23a48f8a79b6984abe951ec2087305857d0b642d", size = 660287, upload-time = "2026-08-31T18:21:51.343Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/12/9f40fe59400bc2bf93f5de239f4c53e8cb79292c91cc864b8ee95d423d32/ai_atlas_nexus-2.0.0-py3-none-any.whl", hash = "sha256:814eb524c6db83fb53d945609cb8233d445941d2873c115922a37f6d45fd7236", size = 878171, upload-time = "2026-11-23T16:47:57.385Z" },
 ]
 
 [[package]]
@@ -286,7 +285,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "ai-atlas-nexus", specifier = "==1.2.5" },
+    { name = "ai-atlas-nexus", specifier = "==2.0.0" },
     { name = "aiohttp", specifier = ">=3.14.0" },
     { name = "docling", specifier = ">=2.0,<3.0" },
     { name = "dspy", marker = "extra == 'experiments'", specifier = ">=2.0" },
@@ -1047,15 +1046,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ed/bc/68da7dd749b72884dc22e898562f335002d70306069d496376e5ff3b6153/cymem-2.0.13-cp313-cp313t-musllinux_1_2_x86_64.whl", hash = "sha256:9d441d0e45798ec1fd330373bf7ffa6b795f229275f64016b6a193e6e2a51522", size = 290353, upload-time = "2025-11-14T14:58:00.562Z" },
     { url = "https://files.pythonhosted.org/packages/50/23/dbf2ad6ecd19b99b3aab6203b1a06608bbd04a09c522d836b854f2f30f73/cymem-2.0.13-cp313-cp313t-win_amd64.whl", hash = "sha256:d1c950eebb9f0f15e3ef3591313482a5a611d16fc12d545e2018cd607f40f472", size = 44764, upload-time = "2025-11-14T14:58:01.793Z" },
     { url = "https://files.pythonhosted.org/packages/54/3f/35701c13e1fc7b0895198c8b20068c569a841e0daf8e0b14d1dc0816b28f/cymem-2.0.13-cp313-cp313t-win_arm64.whl", hash = "sha256:042e8611ef862c34a97b13241f5d0da86d58aca3cecc45c533496678e75c5a1f", size = 38964, upload-time = "2025-11-14T14:58:02.87Z" },
-]
-
-[[package]]
-name = "cymple"
-version = "0.12.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/03/ec/337f30befe8bffca9c82df7fa65e10f4ed93380e18d8b1d6910a7fbea930/cymple-0.12.0.tar.gz", hash = "sha256:25fffe86e723b369f2fb15a00a4f1fdc3962f2bb43fbe7a51e622b676a8dcf3d", size = 14749, upload-time = "2024-11-06T13:53:56.741Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/25/10/6b255e08be93b41242048d6ce267ee10dc2db15a524e0cef7c8d8bbd9e20/cymple-0.12.0-py2.py3-none-any.whl", hash = "sha256:783b21242accd4db320623afad7acf366cf84129f15125c2f5112f231c17ba7a", size = 11990, upload-time = "2024-11-06T13:53:55.266Z" },
 ]
 
 [[package]]

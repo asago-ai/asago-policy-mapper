@@ -12,7 +12,7 @@ dependencies = [
     "docling>=2.0,<3.0",
     "torch>=2.11,<2.16",
     "transformers>=5.5,<5.26",
-    "ai-atlas-nexus==1.2.5",
+    "ai-atlas-nexus==2.0.0",
     "sentence-transformers>=3.0",
     "rank-bm25>=0.2",
     "spacy>=3.7",
