@@ -236,6 +236,7 @@ STAGES = (
     "variant_grounding",
     "expansion_grounding",
     "causal_synthesis",
+    "scope",
 )
 
 

@@ -56,7 +56,7 @@ def _run_reentry(
         monkeypatch.setattr(
             pipeline,
             "ground_risk_group",
-            lambda chunks, chunk_indices, risks, client, model, document, records=None: {
+            lambda chunks, chunk_indices, risks, client, model, document, records=None, system_scope=None: {
                 rid: ([EvidenceSpan(text=quote, document=document, chunk_index=0)], conf)
             },
         )
