@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 
+import pytest
+from pydantic import TypeAdapter, ValidationError
+
 from asago_policy_mapper.extract.models import (
     DecisionCallRecord,
     DecisionItem,
@@ -12,6 +15,7 @@ from asago_policy_mapper.extract.models import (
     FilteredCandidate,
     RetrievalStats,
 )
+from asago_policy_mapper.extract.prefilter_config import PrefilterProfile
 
 
 def _result(**extra) -> ExtractionResult:
@@ -109,17 +113,49 @@ def test_extraction_result_decision_calls_none_omitted_empty_list_emitted():
     call = DecisionCallRecord(
         stage="prefilter",
         chunk_index=2,
-        request={"context": "text", "items": []},
+        requests=[{"context": "text", "items": [], "synthesized": True}],
         decision=_decision_log(),
-        synthesized=True,
     )
     on_populated = _result(decision_calls=[call])
     dumped_pop = json.loads(on_populated.model_dump_json())
     assert len(dumped_pop["decision_calls"]) == 1
-    assert dumped_pop["decision_calls"][0]["synthesized"] is True
+    assert dumped_pop["decision_calls"][0]["requests"][0]["synthesized"] is True
+    assert "responses" not in dumped_pop["decision_calls"][0]
     assert dumped_pop["decision_calls"][0]["decision"]["rule_id"] == "drop-threshold/1"
 
 
-def test_decision_call_record_allows_null_decision():
-    rec = DecisionCallRecord(stage="prefilter", chunk_index=0, request=[], decision=None)
-    assert json.loads(rec.model_dump_json())["decision"] is None
+def test_decision_call_record_allows_null_decision_and_optional_responses():
+    rec = DecisionCallRecord(stage="prefilter", chunk_index=0, requests=[], decision=None)
+    dumped = json.loads(rec.model_dump_json())
+    assert dumped["decision"] is None
+    assert "responses" not in dumped
+
+    rec_with_resp = DecisionCallRecord(
+        stage="prefilter", chunk_index=0, requests=[{}], responses=[{"usage": {"truncated": False}}], decision=None
+    )
+    assert json.loads(rec_with_resp.model_dump_json())["responses"] == [{"usage": {"truncated": False}}]
+
+
+@pytest.mark.parametrize(
+    ("provider", "base_url", "model", "key_env"),
+    [
+        ("openai", "https://openai.example.test", "gpt-6-luna", "POLICY_MAPPER_OPENAI_API_KEY"),
+        ("gemini", "https://gemini.example.test", "gemini-decision-1", "POLICY_MAPPER_GEMINI_API_KEY"),
+    ],
+)
+def test_decisions_providers_are_discriminated_and_require_explicit_fields(provider, base_url, model, key_env):
+    with pytest.raises(ValidationError):
+        TypeAdapter(PrefilterProfile).validate_python({"provider": provider})
+    profile = TypeAdapter(PrefilterProfile).validate_python(
+        {"provider": provider, "base_url": base_url, "model": model, "api_key_env": key_env}
+    )
+    assert (profile.provider, profile.base_url, profile.model, profile.api_key_env) == (
+        provider,
+        base_url,
+        model,
+        key_env,
+    )
+    with pytest.raises(ValidationError):
+        TypeAdapter(PrefilterProfile).validate_python(
+            {"provider": provider, "base_url": "ftp://x", "model": model, "api_key_env": key_env}
+        )
