@@ -12,6 +12,9 @@ from asago_policy_mapper.prompts import render_prompt
 
 logger = logging.getLogger(__name__)
 
+# Provider error messages can be long (some echo the request); incidents keep the start.
+_MAX_ERROR_CHARS = 500
+
 
 @dataclass
 class ChunkGroup:
@@ -85,12 +88,28 @@ def _generate_group_queries(
             messages=messages,
         )
         response = outcome.value
-    except Exception:
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
         logger.warning(
-            "Query generation failed for group section=%s chunks=%s, falling back",
+            "Query generation failed for group section=%s chunks=%s, falling back: %s",
             group.section,
             group.chunk_indices,
+            error,
         )
+        # Record the fallback so a run whose groups fell back to per-chunk retrieval (rate limits,
+        # timeouts, invalid output) is visible in token_usage.incidents, not only in the log.
+        tracker = getattr(stage_client, "tracker", None)
+        if tracker is not None:
+            tracker.record_incident(
+                "query_gen_fallback",
+                f"Query generation failed, falling back to per-chunk retrieval: {error}",
+                counts={
+                    "chunk_indices": list(group.chunk_indices),
+                    "section": group.section,
+                    "error_type": type(exc).__name__,
+                },
+                stage="query_gen",
+            )
         return group, None, None
     duration_ms = (time.time() - t0) * 1000
     record = (
