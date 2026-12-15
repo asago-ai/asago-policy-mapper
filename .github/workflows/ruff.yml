@@ -23,7 +23,7 @@ jobs:
       - name: Check Ruff formatting
         run: ruff format --check src/ tests/
       - name: Set up uv
-        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v8
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v8
         with:
           enable-cache: true
       - name: Install dependencies
