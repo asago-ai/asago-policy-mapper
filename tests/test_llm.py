@@ -539,6 +539,10 @@ class TestBudgetMaxTokens:
 # ---------------------------------------------------------------------------
 
 
+def test_default_output_budget_is_16384():
+    assert LLMConfig(base_url="http://test", model="test-model").max_tokens == 16384
+
+
 class TestCallWithRetry:
     def _make_config(self):
         return LLMConfig(base_url="http://test", model="test-model")

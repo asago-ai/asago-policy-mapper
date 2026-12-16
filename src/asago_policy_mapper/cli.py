@@ -424,10 +424,10 @@ def extract(
     ),
     max_concurrent: int = typer.Option(32, "--max-concurrent", help="Max parallel LLM calls"),
     max_tokens: int = typer.Option(
-        8192,
+        16384,
         "--max-tokens",
         envvar="POLICY_MAPPER_MAX_OUTPUT_TOKENS",
-        help="Max LLM output tokens per call (default: 8192)",
+        help="Max LLM output tokens per call (default: 16384)",
     ),
     output_token_parameter: str = typer.Option(
         "max_tokens",
