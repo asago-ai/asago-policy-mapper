@@ -289,9 +289,12 @@ def test_hybrid_search_explicit_rerank_overrides_floor():
     idx.search_bm25 = lambda q, top_k=100: [c1]
     idx.search_semantic = lambda q, top_k=100: [c1]
     rerank_calls: list[str] = []
-    idx.rerank = lambda text, cands, top_k=50: (
+    idx._rerank_with_scores = lambda text, cands, top_k=50: (
         rerank_calls.append(text),
-        [c.model_copy(update={"cross_encoder_score": 0.9}) for c in cands],
+        (
+            [c.model_copy(update={"cross_encoder_score": 0.9, "rerank_source": "cross_encoder"}) for c in cands],
+            {c.risk_id: 0.9 for c in cands},
+        ),
     )[1]
 
     out = idx.hybrid_search("q", rrf_min_score=0.5, rerank=True)

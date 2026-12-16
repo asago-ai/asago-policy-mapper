@@ -113,6 +113,23 @@ def _join_context(chunks: list[Chunk], ordered: list[int]) -> str:
     return "\n\n".join(parts)
 
 
+def build_chunk_context_indices(
+    chunks: list[Chunk],
+    max_context_tokens: int = 1024,
+    only: set[int] | None = None,
+) -> list[list[int]]:
+    """Return, per chunk, the ordered chunk indices included in its enriched context."""
+    indices: list[list[int]] = []
+    for i, chunk in enumerate(chunks):
+        if only is not None and i not in only:
+            indices.append([])
+            continue
+        budget = max_context_tokens - len(chunk.text.split())
+        before_indices, after_indices, _ = _expand_neighbor_indices(chunks, i, budget)
+        indices.append(before_indices + [i] + after_indices)
+    return indices
+
+
 def build_chunk_contexts(
     chunks: list[Chunk],
     max_context_tokens: int = 1024,
@@ -123,19 +140,7 @@ def build_chunk_contexts(
     ``only`` builds contexts for those chunk indexes alone (the others get
     empty strings); neighbors still resolve against the full chunk list.
     """
-    contexts: list[str] = []
-    for i, chunk in enumerate(chunks):
-        if only is not None and i not in only:
-            contexts.append("")
-            continue
-        core_tokens = len(chunk.text.split())
-        budget = max_context_tokens - core_tokens
-
-        before_indices, after_indices, _ = _expand_neighbor_indices(chunks, i, budget)
-        ordered = before_indices + [i] + after_indices
-        contexts.append(_join_context(chunks, ordered))
-
-    return contexts
+    return [_join_context(chunks, ordered) for ordered in build_chunk_context_indices(chunks, max_context_tokens, only)]
 
 
 def build_padded_text(
@@ -174,26 +179,80 @@ def build_padded_text(
     return " ".join(parts)
 
 
+def _is_unscored(c: ScoredCandidate) -> bool:
+    """True when the reranker left ``c`` unscored."""
+    return c.rerank_unscored
+
+
+def _split_unscored(
+    candidates: list[ScoredCandidate],
+) -> tuple[list[ScoredCandidate], list[ScoredCandidate]]:
+    """Split candidates into scored and unscored lists."""
+    scored: list[ScoredCandidate] = []
+    unscored: list[ScoredCandidate] = []
+    for c in candidates:
+        if _is_unscored(c):
+            unscored.append(c)
+        else:
+            scored.append(c)
+    return scored, unscored
+
+
+def _cap_unscored(
+    unscored: list[ScoredCandidate], top_n_judge: int
+) -> tuple[list[ScoredCandidate], list[ScoredCandidate]]:
+    """Keep at most ``top_n_judge`` unscored riders for borderline judging; discard the rest."""
+    if len(unscored) <= top_n_judge:
+        return unscored, []
+    return unscored[:top_n_judge], unscored[top_n_judge:]
+
+
 def classify_by_threshold(
     candidates: list[ScoredCandidate],
     *,
     threshold_high: float,
     threshold_low: float = 0.15,
     bm25_rescue_rank: int = 0,
+    top_n_judge: int = 5,
 ) -> tuple[list[ScoredCandidate], list[ScoredCandidate], list[ScoredCandidate]]:
+    scored, unscored = _split_unscored(candidates)
+    riders, over_cap = _cap_unscored(unscored, top_n_judge)
     accepted = []
     borderline = []
-    discarded = []
-    for c in candidates:
+    discarded = list(over_cap)
+    for c in scored:
         if c.cross_encoder_score >= threshold_high:
             accepted.append(c)
         elif c.cross_encoder_score >= threshold_low:
             borderline.append(c)
-        elif bm25_rescue_rank > 0 and c.bm25_rank > 0 and c.bm25_rank <= bm25_rescue_rank:
+        elif _is_bm25_rescued(c, bm25_rescue_rank):
             borderline.append(c)
         else:
             discarded.append(c)
+    borderline.extend(riders)
     return accepted, borderline, discarded
+
+
+def _is_bm25_rescued(candidate: ScoredCandidate, bm25_rescue_rank: int) -> bool:
+    return bm25_rescue_rank > 0 and 0 < candidate.bm25_rank <= bm25_rescue_rank
+
+
+def _rank_bucket(
+    rank: int,
+    candidate: ScoredCandidate,
+    *,
+    top_n_accept: int,
+    top_n_judge: int,
+    min_score_floor: float,
+    bm25_rescue_rank: int,
+) -> str:
+    if min_score_floor > 0 and candidate.cross_encoder_score < min_score_floor:
+        return "borderline" if _is_bm25_rescued(candidate, bm25_rescue_rank) else "discarded"
+    if rank < top_n_accept:
+        return "accepted"
+    if rank < top_n_accept + top_n_judge or _is_bm25_rescued(candidate, bm25_rescue_rank):
+        return "borderline"
+    return "discarded"
 
 
 def classify_by_rank(
@@ -204,25 +263,22 @@ def classify_by_rank(
     min_score_floor: float = 0.0,
     bm25_rescue_rank: int = 0,
 ) -> tuple[list[ScoredCandidate], list[ScoredCandidate], list[ScoredCandidate]]:
-    ranked = sorted(candidates, key=lambda c: c.cross_encoder_score, reverse=True)
-    accepted = []
-    borderline = []
-    discarded = []
+    scored, unscored = _split_unscored(candidates)
+    riders, over_cap = _cap_unscored(unscored, top_n_judge)
+    ranked = sorted(scored, key=lambda c: c.cross_encoder_score, reverse=True)
+    buckets: dict[str, list[ScoredCandidate]] = {"accepted": [], "borderline": [], "discarded": list(over_cap)}
     for i, c in enumerate(ranked):
-        if min_score_floor > 0 and c.cross_encoder_score < min_score_floor:
-            if bm25_rescue_rank > 0 and c.bm25_rank > 0 and c.bm25_rank <= bm25_rescue_rank:
-                borderline.append(c)
-            else:
-                discarded.append(c)
-        elif i < top_n_accept:
-            accepted.append(c)
-        elif i < top_n_accept + top_n_judge:
-            borderline.append(c)
-        elif bm25_rescue_rank > 0 and c.bm25_rank > 0 and c.bm25_rank <= bm25_rescue_rank:
-            borderline.append(c)
-        else:
-            discarded.append(c)
-    return accepted, borderline, discarded
+        bucket = _rank_bucket(
+            i,
+            c,
+            top_n_accept=top_n_accept,
+            top_n_judge=top_n_judge,
+            min_score_floor=min_score_floor,
+            bm25_rescue_rank=bm25_rescue_rank,
+        )
+        buckets[bucket].append(c)
+    buckets["borderline"].extend(riders)
+    return buckets["accepted"], buckets["borderline"], buckets["discarded"]
 
 
 def classify_candidates(
@@ -241,6 +297,7 @@ def classify_candidates(
             threshold_high=threshold_high,
             threshold_low=threshold_low if threshold_low is not None else 0.15,
             bm25_rescue_rank=bm25_rescue_rank,
+            top_n_judge=top_n_judge,
         )
     return classify_by_rank(
         candidates,
@@ -407,6 +464,23 @@ class ChunkResult:
     stats: dict
 
 
+class PipelineInvariantError(RuntimeError):
+    """A pipeline stage received state that earlier stages guarantee impossible."""
+
+
+def _count_bm25_rescued(borderline: list[ScoredCandidate], floor: float, bm25_rescue_rank: int) -> int:
+    return sum(
+        1
+        for c in borderline
+        if not _is_unscored(c) and c.cross_encoder_score < floor and _is_bm25_rescued(c, bm25_rescue_rank)
+    )
+
+
+def _stamp_accepted_by(candidates: list[ScoredCandidate], label: str) -> list[ScoredCandidate]:
+    """Return copies of candidates stamped with how each was selected."""
+    return [c.model_copy(update={"accepted_by": label}) for c in candidates]
+
+
 def retrieve_chunk(
     chunks: list[Chunk],
     chunk_index: int,
@@ -432,6 +506,7 @@ def retrieve_chunk(
         rrf_min_score=rrf_min_score,
         rerank=use_cross_encoder,
     )
+    rerank_unscored = sum(1 for c in candidates if _is_unscored(c))
 
     if not use_cross_encoder:
         return ChunkResult(
@@ -439,7 +514,7 @@ def retrieve_chunk(
             source=chunk.source,
             page=chunk.page,
             section=chunk.section,
-            accepted=candidates,
+            accepted=_stamp_accepted_by(candidates, "rrf"),
             borderline=[],
             borderline_judged=[],
             stats={
@@ -448,6 +523,7 @@ def retrieve_chunk(
                 "borderline": 0,
                 "discarded": 0,
                 "bm25_rescued": 0,
+                "rerank_unscored": rerank_unscored,
             },
         )
 
@@ -461,16 +537,15 @@ def retrieve_chunk(
         threshold_low=threshold_low,
     )
     floor = threshold_low if threshold_low is not None else min_score_floor
-    bm25_rescued = sum(
-        1 for c in borderline if c.cross_encoder_score < floor and c.bm25_rank > 0 and c.bm25_rank <= bm25_rescue_rank
-    )
+    bm25_rescued = _count_bm25_rescued(borderline, floor, bm25_rescue_rank)
+    accepted_by = "threshold" if threshold_high is not None else "rank"
     return ChunkResult(
         chunk_index=chunk_index,
         source=chunk.source,
         page=chunk.page,
         section=chunk.section,
-        accepted=accepted,
-        borderline=borderline,
+        accepted=_stamp_accepted_by(accepted, accepted_by),
+        borderline=_stamp_accepted_by(borderline, accepted_by),
         borderline_judged=[],
         stats={
             "candidates_retrieved": len(candidates),
@@ -478,6 +553,7 @@ def retrieve_chunk(
             "borderline": len(borderline),
             "discarded": len(discarded),
             "bm25_rescued": bm25_rescued,
+            "rerank_unscored": rerank_unscored,
         },
     )
 
@@ -494,8 +570,11 @@ def _stage_context(chunk_contexts: Sequence[str], chunk_index: int, chunks: Sequ
     return _stage_context_value(context, chunk)
 
 
-def determine_accepted_by(candidate, *, borderline_judged, use_cross_encoder, no_judge):
-    """Label how a candidate entered grounding."""
-    if candidate in borderline_judged:
-        return "auto_promoted" if no_judge else "llm_judge"
-    return "threshold" if use_cross_encoder else "rrf"
+def determine_accepted_by(candidate):
+    """Return the selection label stamped on ``candidate`` or raise ``PipelineInvariantError``."""
+    if candidate.accepted_by is not None:
+        return candidate.accepted_by
+    raise PipelineInvariantError(
+        f"candidate {candidate.risk_id} reached acceptance without a selection label; "
+        "retrieval, query generation and the judge must stamp every accepted candidate"
+    )
