@@ -10,7 +10,7 @@
 ## Candidate risks
 
 {% for risk in risks %}
-- **{{ risk.risk_id }}** ({{ risk.risk_name }}): {{ risk.risk_description }}
+- **{{ risk.risk_id }}**{% if risk.risk_type == "agentic" %} [agentic]{% endif %} ({{ risk.risk_name }}): {{ risk.risk_description }}
 {% endfor %}
 
 For each risk, respond with:
