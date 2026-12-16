@@ -21,7 +21,7 @@ from asago_policy_mapper.extract.attribute import (
 )
 from asago_policy_mapper.extract.calllog import parallel_map_with_calls
 from asago_policy_mapper.extract.index import RiskIndex
-from asago_policy_mapper.extract.merge import merge_matches
+from asago_policy_mapper.extract.merge import _tiebreak_key, merge_matches
 from asago_policy_mapper.extract.models import (
     ChunkSummary,
     DecisionCallRecord,
@@ -320,6 +320,11 @@ def _run_grounding(
     return all_matches, all_filtered, grounding_filtered
 
 
+def _variant_evidence_key(e: EvidenceSpan) -> tuple:
+    """Total-order key picking the evidence span variants ground against."""
+    return (-e.cross_encoder_score, e.chunk_index, e.text, _tiebreak_key(e))
+
+
 def _ground_variants_one(
     parent_match,
     chunks,
@@ -339,7 +344,7 @@ def _ground_variants_one(
     if not evidence:
         return parent_match, {}
 
-    best_ev = max(evidence, key=lambda e: e.cross_encoder_score, default=evidence[0])
+    best_ev = min(evidence, key=_variant_evidence_key)
     ci = best_ev.chunk_index
     text = chunk_contexts[ci] if chunk_contexts and ci < len(chunk_contexts) else chunks[ci].text
     chunk = chunks[ci]
