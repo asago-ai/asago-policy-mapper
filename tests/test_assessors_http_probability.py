@@ -209,23 +209,43 @@ class TestBatchingAndResponses:
         assert _assess_one(lambda _req, _body: payload).answers["R-1"] == (NoAnswer(expected_reason),)
 
     @pytest.mark.parametrize(
-        ("responder", "api_key", "expected_reason", "detail_contains"),
+        ("responder", "api_key", "expected_reason", "detail_contains", "expected_record"),
         [
-            pytest.param(lambda _r, _b: httpx.Response(503, text="down"), "", "error", "HTTP 503", id="http-503"),
-            pytest.param(lambda _r, _b: httpx.Response(200, content=b"not-json"), "", "error", "JSON:", id="bad-json"),
             pytest.param(
-                lambda _r, _b: (_ for _ in ()).throw(httpx.ReadTimeout("timed out")), "", "timeout", "", id="timeout"
+                lambda _r, _b: httpx.Response(503, text="down"),
+                "",
+                "error",
+                "HTTP 503",
+                {"error": "error", "status": 503},
+                id="http-503",
+            ),
+            pytest.param(
+                lambda _r, _b: httpx.Response(200, content=b"not-json"),
+                "",
+                "error",
+                "JSON:",
+                {"error": "error", "status": 200},
+                id="bad-json",
+            ),
+            pytest.param(
+                lambda _r, _b: (_ for _ in ()).throw(httpx.ReadTimeout("timed out")),
+                "",
+                "timeout",
+                "",
+                {"error": "timeout", "status": None},
+                id="timeout",
             ),
             pytest.param(
                 lambda _r, _b: (_ for _ in ()).throw(httpx.ConnectError(f"failed with {SECRET}")),
                 SECRET,
                 "error",
                 REDACTED,
+                {"error": "error", "status": None},
                 id="connect-error-redacted",
             ),
         ],
     )
-    def test_http_and_transport_failures(self, responder, api_key, expected_reason, detail_contains):
+    def test_http_and_transport_failures(self, responder, api_key, expected_reason, detail_contains, expected_record):
         batch = _assess_one(responder, api_key=api_key)
         (ans,) = batch.answers["R-1"]
         assert isinstance(ans, NoAnswer)
@@ -233,6 +253,7 @@ class TestBatchingAndResponses:
         if detail_contains:
             assert detail_contains in ans.detail
         assert SECRET not in ans.detail
+        assert batch.exchange["responses"] == [expected_record]
 
     def test_client_lifecycle_closes_owned_client_not_injected_transport(self):
         injected = MagicMock(spec=httpx.BaseTransport)

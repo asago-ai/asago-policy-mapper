@@ -109,17 +109,24 @@ def test_extraction_result_decision_calls_none_omitted_empty_list_emitted():
     call = DecisionCallRecord(
         stage="prefilter",
         chunk_index=2,
-        request={"context": "text", "items": []},
+        requests=[{"context": "text", "items": [], "synthesized": True}],
         decision=_decision_log(),
-        synthesized=True,
     )
     on_populated = _result(decision_calls=[call])
     dumped_pop = json.loads(on_populated.model_dump_json())
     assert len(dumped_pop["decision_calls"]) == 1
-    assert dumped_pop["decision_calls"][0]["synthesized"] is True
+    assert dumped_pop["decision_calls"][0]["requests"][0]["synthesized"] is True
+    assert "responses" not in dumped_pop["decision_calls"][0]
     assert dumped_pop["decision_calls"][0]["decision"]["rule_id"] == "drop-threshold/1"
 
 
-def test_decision_call_record_allows_null_decision():
-    rec = DecisionCallRecord(stage="prefilter", chunk_index=0, request=[], decision=None)
-    assert json.loads(rec.model_dump_json())["decision"] is None
+def test_decision_call_record_allows_null_decision_and_optional_responses():
+    rec = DecisionCallRecord(stage="prefilter", chunk_index=0, requests=[], decision=None)
+    dumped = json.loads(rec.model_dump_json())
+    assert dumped["decision"] is None
+    assert "responses" not in dumped
+
+    rec_with_resp = DecisionCallRecord(
+        stage="prefilter", chunk_index=0, requests=[{}], responses=[{"usage": {"truncated": False}}], decision=None
+    )
+    assert json.loads(rec_with_resp.model_dump_json())["responses"] == [{"usage": {"truncated": False}}]
