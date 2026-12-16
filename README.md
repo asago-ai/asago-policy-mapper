@@ -67,7 +67,7 @@ flowchart LR
 2. **Chunk** — Split into ~512-token chunks with page/section metadata
 3. **Filter agentic risks** — If the document does not contain agent-related terminology, agentic risks are removed from the catalogue before indexing
 4. **Index** — Build BM25 + bi-encoder + cross-encoder index over Nexus risks. Variant risks (IDs containing `---`) are collapsed into synthetic parent entries for indexing.
-5. **Query gen** *(optional, on by default)* — LLM generates 1-3 search queries per section group in risk-taxonomy vocabulary (parallel; disable with `--no-query-gen`)
+5. **Query gen** *(optional, on by default)* — LLM generates 1-3 search queries per section group in risk-taxonomy vocabulary (disable with `--no-query-gen`). A group whose call fails falls back to per-chunk retrieval, its chunks are listed in `metadata.query_gen_fallback_chunks`.  And the failure (error type, chunks, section) in `token_usage.incidents` as a `query_gen_fallback` incident
 6. **Retrieve** — Hybrid search using generated queries (or, with `--no-query-gen`, per-chunk BM25 + semantic search with RRF fusion and cross-encoder reranking)
 7. **Judge** — LLM judges borderline candidates (parallel; only applies to fallback chunks in query-gen mode, since query-gen chunks bypass borderline classification)
 8. **Ground** — LLM extracts evidence passages and confidence (parallel, multi-pass)
