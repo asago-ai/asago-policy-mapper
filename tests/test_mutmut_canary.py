@@ -7,7 +7,7 @@ as survived. This guard runs one known-killable mutant through the real mutmut
 machinery and asserts it dies, so a broken sandbox fails loudly instead of
 producing false scores.
 
-See "Mutation testing" in CLAUDE.md for the workflow this protects.
+See docs/mutation-testing.md for the workflow this protects.
 """
 
 import json
