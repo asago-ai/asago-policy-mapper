@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import Any
 
 import numpy as np
 from rank_bm25 import BM25Okapi
@@ -398,32 +399,87 @@ def _scored_candidates(candidates: list[ScoredCandidate], scores: np.ndarray, to
     return results
 
 
-def _rescue_and_merge_scores(
-    reranked: list[ScoredCandidate], rrf_candidates: list[ScoredCandidate], bm25_rescue_rank: int
-) -> list[ScoredCandidate]:
-    if bm25_rescue_rank > 0:
-        reranked_ids = {c.risk_id for c in reranked}
-        for c in rrf_candidates:
-            if c.risk_id not in reranked_ids and 0 < c.bm25_rank <= bm25_rescue_rank:
-                reranked.append(c)
+def _measured_scores(candidates: list[ScoredCandidate], scores: np.ndarray) -> dict[str, float]:
+    """Map every candidate id the reranker scored to its measured score.
 
+    The rerank window can be larger than the top-k slice the pipeline keeps;
+    BM25 rescue re-admits sliced-out candidates, and their measured score
+    must survive that slice.
+    """
+    measured: dict[str, float] = {}
+    for c, score in zip(candidates, scores):
+        s = float(score)
+        if np.isnan(s) or np.isinf(s):
+            continue
+        measured[c.risk_id] = s
+    return measured
+
+
+def _stamp_rerank_score(
+    candidate: ScoredCandidate,
+    score: float | None,
+    source: str,
+    **extra: Any,
+) -> ScoredCandidate:
+    """Return a copy of ``candidate`` stamped with ``score``/``source`` (or unmeasured 0.0/None)."""
+    update: dict[str, Any] = {
+        **extra,
+        "cross_encoder_score": score if score is not None else 0.0,
+        "rerank_source": source if score is not None else None,
+    }
+    return candidate.model_copy(update=update)
+
+
+def _bm25_rescued_candidates(
+    candidates: list[ScoredCandidate],
+    exclude_ids: set[str],
+    bm25_rescue_rank: int,
+    measured_scores: dict[str, float],
+    source: str,
+) -> list[ScoredCandidate]:
+    """Return top-BM25 candidates outside ``exclude_ids``, preserving any measured rerank score."""
+    if bm25_rescue_rank <= 0:
+        return []
+    return [
+        _stamp_rerank_score(c, measured_scores.get(c.risk_id), source)
+        for c in candidates
+        if c.risk_id not in exclude_ids and 0 < c.bm25_rank <= bm25_rescue_rank
+    ]
+
+
+def _merge_rrf_fields(candidate: ScoredCandidate, source: ScoredCandidate | None) -> ScoredCandidate:
+    if source is None:
+        return candidate
+    return candidate.model_copy(
+        update={
+            "rrf_score": source.rrf_score,
+            "bm25_rank": source.bm25_rank,
+            "embedding_distance": source.embedding_distance,
+        }
+    )
+
+
+def _rescue_and_merge_scores(
+    reranked: list[ScoredCandidate],
+    rrf_candidates: list[ScoredCandidate],
+    bm25_rescue_rank: int,
+    measured_scores: dict[str, float],
+) -> list[ScoredCandidate]:
+    """Merge rerank results with BM25 rescue, keeping measured scores.
+
+    ``measured_scores`` is required: a caller that omits it would treat
+    every rescued candidate as unmeasured and stamp the placeholder 0.0 as
+    if the reranker never ran — the exact lie the map exists to prevent.
+    """
+    rescued = _bm25_rescued_candidates(
+        rrf_candidates,
+        {c.risk_id for c in reranked},
+        bm25_rescue_rank,
+        measured_scores,
+        "cross_encoder",
+    )
     rrf_lookup = {c.risk_id: c for c in rrf_candidates}
-    results = []
-    for c in reranked:
-        source = rrf_lookup.get(c.risk_id)
-        if source:
-            results.append(
-                c.model_copy(
-                    update={
-                        "rrf_score": source.rrf_score,
-                        "bm25_rank": source.bm25_rank,
-                        "embedding_distance": source.embedding_distance,
-                    }
-                )
-            )
-        else:
-            results.append(c)
-    return results
+    return [_merge_rrf_fields(c, rrf_lookup.get(c.risk_id)) for c in (*reranked, *rescued)]
 
 
 class _SyntheticRisk:
@@ -749,13 +805,27 @@ class RiskIndex:
                     risk_description=meta["description"],
                     cross_encoder_score=float(scores[idx]),
                     embedding_distance=0.0,
+                    rerank_source="colbert",
                 )
             )
         return results
 
     def rerank(self, text: str, candidates: list[ScoredCandidate], top_k: int = 50) -> list[ScoredCandidate]:
+        """Rerank candidates, keeping the top-k by measured score.
+
+        Every candidate in the window is measured; only the top-k slice is
+        returned. Callers that re-admit sliced-out candidates (BM25 rescue)
+        read the full measurement from ``_rerank_with_scores``.
+        """
+        reranked, _ = self._rerank_with_scores(text, candidates, top_k)
+        return reranked
+
+    def _rerank_with_scores(
+        self, text: str, candidates: list[ScoredCandidate], top_k: int = 50
+    ) -> tuple[list[ScoredCandidate], dict[str, float]]:
+        """Rerank and also return every measured score in the window."""
         if not candidates or (not self._cross_encoder and not self._remote_cross_encoder):
-            return []
+            return [], {}
         pairs = _rerank_pairs(self._is_nli, text, candidates)
         if self._remote_cross_encoder is not None:
             raw_scores = self._remote_cross_encoder.predict(pairs)
@@ -764,7 +834,9 @@ class RiskIndex:
             raw_scores = self._cross_encoder.predict(pairs)
         raw_scores = np.array(raw_scores)
         scores = self._score_normalizer(raw_scores)
-        return _scored_candidates(candidates, scores, top_k)
+        scored = _scored_candidates(candidates, scores, top_k)
+        stamped = [c.model_copy(update={"rerank_source": "cross_encoder"}) for c in scored]
+        return stamped, _measured_scores(candidates, scores)
 
     def hybrid_search(
         self,
@@ -805,8 +877,11 @@ class RiskIndex:
             )
 
         if _should_rerank(rerank, rrf_min_score):
-            reranked = self.rerank(text, rrf_candidates, top_k=top_k)
-            return _rescue_and_merge_scores(reranked, rrf_candidates, bm25_rescue_rank)
+            reranked, measured = self._rerank_with_scores(text, rrf_candidates, top_k=top_k)
+            return _rescue_and_merge_scores(reranked, rrf_candidates, bm25_rescue_rank, measured)
+        # RRF-floor mode skips the reranker; the candidate score stays at its
+        # 0.0 default and rerank_source stays None. The null for "not
+        # calculated" is written at the RiskMatch boundary.
         return [c for c in rrf_candidates if c.rrf_score >= rrf_min_score][:top_k]
 
     def _hybrid_search_colbert(
@@ -836,31 +911,35 @@ class RiskIndex:
         colbert_scores = {c.risk_id: c.cross_encoder_score for c in colbert_results}
 
         sorted_ids = sorted(rrf_scores, key=lambda k: rrf_scores[k], reverse=True)[:top_k]
-
-        results = []
-        for rid in sorted_ids:
-            c = candidate_data[rid]
-            results.append(
-                c.model_copy(
-                    update={
-                        "rrf_score": rrf_scores[rid],
-                        "bm25_rank": bm25_ranks.get(rid, 0),
-                        "cross_encoder_score": colbert_scores.get(rid, 0.0),
-                    }
-                )
+        results = [
+            _stamp_rerank_score(
+                candidate_data[rid],
+                colbert_scores.get(rid),
+                "colbert",
+                rrf_score=rrf_scores[rid],
+                bm25_rank=bm25_ranks.get(rid, 0),
             )
-
-        if bm25_rescue_rank > 0:
-            result_ids = {c.risk_id for c in results}
-            for c in bm25_results:
-                if c.risk_id not in result_ids and c.bm25_rank <= bm25_rescue_rank:
-                    results.append(
-                        c.model_copy(
-                            update={
-                                "rrf_score": rrf_scores.get(c.risk_id, 0),
-                                "cross_encoder_score": colbert_scores.get(c.risk_id, 0.0),
-                            }
-                        )
-                    )
-
+            for rid in sorted_ids
+        ]
+        results.extend(
+            _colbert_bm25_rescued(
+                bm25_results, {c.risk_id for c in results}, bm25_rescue_rank, rrf_scores, colbert_scores
+            )
+        )
         return results
+
+
+def _colbert_bm25_rescued(
+    bm25_results: list[ScoredCandidate],
+    result_ids: set[str],
+    bm25_rescue_rank: int,
+    rrf_scores: dict[str, float],
+    colbert_scores: dict[str, float],
+) -> list[ScoredCandidate]:
+    if bm25_rescue_rank <= 0:
+        return []
+    return [
+        _stamp_rerank_score(c, colbert_scores.get(c.risk_id), "colbert", rrf_score=rrf_scores.get(c.risk_id, 0))
+        for c in bm25_results
+        if c.risk_id not in result_ids and c.bm25_rank <= bm25_rescue_rank
+    ]
