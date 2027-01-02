@@ -26,6 +26,12 @@ def test_extract_command_exists():
     assert "Extract risks" in result.stdout or "extract" in result.stdout.lower()
 
 
+def test_extract_max_tokens_default_is_16384():
+    result = runner.invoke(app, ["extract", "--help"], env={"COLUMNS": "200"})
+    assert result.exit_code == 0
+    assert "default: 16384" in _strip_ansi(result.stdout)
+
+
 def test_extract_missing_base_url():
     with tempfile.NamedTemporaryFile(suffix=".txt", mode="w", delete=False) as f:
         f.write("test policy")

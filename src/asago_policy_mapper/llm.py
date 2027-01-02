@@ -192,7 +192,7 @@ class LLMConfig:
     top_p: float | None = None
     top_k: int | None = None
     max_retries: int = 3
-    max_tokens: int = 8192
+    max_tokens: int = 16384
     output_token_parameter: str = "max_tokens"
     service_tier: str | None = None
     max_concurrent: int = 32
