@@ -283,6 +283,48 @@ The result metadata also carries `metadata.run_plan`: the requested retrieval se
 
 `--prefilter-profile PATH` (env var `POLICY_MAPPER_PREFILTER_PROFILE`) turns on the opt-in pre-grounding filter. The profile is a YAML mapping of the HTTP probability endpoint's fields (`base_url`, `model`, `api_key_env`, `timeout_s`, `max_batch`) plus `threshold`; the API key itself is read from the environment variable named by `api_key_env`, never from the profile. `base_url` must be an http(s) URL with a host, `timeout_s` must be greater than 0, and an offsite endpoint whose `api_key_env` variable is unset fails at load. The filter runs once per chunk over the accepted candidates after the judge, using exactly the grounding context, and drops candidates whose grounding probability is at or below the threshold; timeouts, invalid answers and assessor exceptions keep the candidate (fail-open). It requires grounding (it is refused with `--no-grounding`) and the `decision` extra. With the filter on, the result carries `decision_calls` (the exact request bodies, without credentials, and the decision log for each chunk; a request the assessor built for the record instead of sending — a replayed run, or a chunk where the assessor failed before sending — has the call record's `synthesized` field set to true, so the body itself stays exactly the request data) and drops in `grounding_filtered_candidates` with `dropped_by: "prefilter"`, their score and the rule's reason; `retrieval_stats.prefilter_dropped` counts them, and `retrieval_stats.grounding_filtered` counts only candidates grounding itself rejected (the two never overlap); `metadata.prefilter` records the assessor, rule, threshold, endpoint host, offsite flag and fields sent. A run with no documents or an empty risk catalog short-circuits before the filter stage and carries none of these fields; a filter-on run with nothing to assess carries `decision_calls` as an empty list and `prefilter_ran: true`, the same presence convention `retrieval_stats.prefilter_dropped` uses. Expansion is not blacklisted: `expansion_stats.prefilter_reentered` counts dropped catalog ids expansion proposes again, `prefilter_reentered_grounded` those that then grounded, and `prefilter_reentered_parents` dropped synthetic parents (a dropped parent counts as its member variant ids). With the filter off, none of these fields appear and the output is unchanged. `--no-prefilter` turns the filter off, overriding both `POLICY_MAPPER_PREFILTER_PROFILE` and `--prefilter-profile`.
 
+#### Explore the report
+
+Reports use [Asago's visual style](https://github.com/asago-ai/asago-ai.github.io), with the official logo embedded in the HTML, blue and mint accents, and a dark theme by default. The theme toggle retains your light/dark preference.
+
+The report starts with matched-risk totals, taxonomy counts and grounding confidence. Compact charts show matches by theme, taxonomy and grounding confidence. Theme bars are sorted by descending count, with **Other / not yet grouped** always last. Select one or more chart categories to filter the findings; charts and summary totals always describe the full report. Theme coverage and methodology are available under **Technical details → Theme grouping**. The **Review suggested** card clears existing filters and shows Medium, Low and Ungrounded matches.
+
+Hover over, focus or tap the info icon beside any summary card or chart title for an explanation. Press Escape to dismiss it. Opening the Review suggested tooltip leaves your filters unchanged.
+
+Themes cover privacy, fairness, security, reliability, human agency, harmful content, intellectual property and environmental impact. The curated category-to-theme definitions live in `src/asago_policy_mapper/data/report_themes.yaml`, joined to `risk_to_category.sssom.tsv` using only exact/close/broadMatch links. A risk can appear in multiple themes, so theme totals may overlap; the findings list shows each risk once. Matches without a supported link, including custom risks, remain in **Other / not yet grouped**. Themes with no matches are omitted; this does not establish that a topic is absent from the policy.
+
+**Theme mapping coverage is partial and varies by taxonomy.** The grouped count measures how many matched entries have a supported category-to-theme link; it does not measure extraction accuracy or policy completeness. The theme vocabulary is curated by this project, and both the source mappings and grouping choices require review.
+
+The findings table supports search and multiple selections for Theme, Accepted by, Grounding and Taxonomy. Selections within a filter are combined with OR; different filters combine with AND. Each finding shows its themes; expand **How this risk was grouped** to see the source categories. Open a finding to read its supporting quotes, source locations, risk definition, causal explanation and related mitigation guidance. Retrieval scores and LLM diagnostics are under each finding's technical details. Processing statistics, settings, chunks and the full LLM log are in a collapsed technical appendix. Evaluation appears last, only when evaluation data is available.
+
+Theme metadata is added to the HTML during report generation; saved extraction files and evaluation counts are unchanged. Existing results can be regrouped by rebuilding the report, with no Nexus download, labelled policy or LLM calls. Full variant IDs use their own mappings; theme links are not inferred from synthetic parents or risk names.
+
+Counts refer to matched taxonomy entries; several entries can describe a related topic. Grounding confidence describes model-rated document support for a match.
+
+In the configuration section, expand objects and lists to view their complete contents as formatted JSON. Empty lists, empty objects and unset values are labelled explicitly.
+
+The score breakdown explains each retrieval score's range and direction: keyword rank starts at 1 (lower is better), embedding distance ranges from 0 to 2 (lower is closer), reranker scores range from 0 to 1 (higher indicates stronger model-rated relevance), and default RRF scores range up to about 0.0328 (higher is better). These scores describe search relevance; use supporting quotes and grounding confidence to assess document support. Unused scores and known zero placeholders are labelled explicitly; ambiguous zeros remain identified as ambiguous. Original numbers are available under **Raw stored values**.
+
+To preview report layout changes using saved results, regenerate just the HTML:
+
+```bash
+uv run python - <<'PY'
+import json
+from pathlib import Path
+from asago_policy_mapper.extract.report import build_risk_extraction_report
+
+run = Path("output")  # Directory containing your saved extraction
+data = json.loads((run / "risk-extraction.json").read_text())
+build_risk_extraction_report(data, run / "risk-extraction-preview.html")
+PY
+```
+
+Open the generated extraction HTML in a browser. This makes no LLM calls and works offline: PatternFly 6.6.1 CSS, its fonts and images, and Alpine 3.17.4 are bundled into the exported HTML.
+
+Both HTML reports are rendered from Jinja2 templates in `src/asago_policy_mapper/templates/`, with report data embedded using Jinja2's `tojson` filter. The extraction report uses PatternFly HTML/CSS components and utilities, Asago colors, bundled Alpine, and extraction-specific dark mode controls using `.pf-v6-theme-dark`; no React runtime is needed. The annotation report retains its existing Tailwind and Alpine CDN integrations and dark mode controls. Vendored extraction-report asset versions, sources, and license notices are documented in `src/asago_policy_mapper/templates/vendor/README.md`.
+
+Report checks: `uv run pytest tests/test_extract_report.py tests/test_report_themes.py` and `node --test tests/report_interactions.test.cjs` (Node.js 18+).
+
 ### Evaluate against ground truth
 
 ```bash
