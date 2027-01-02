@@ -147,7 +147,8 @@ def test_prefilter_drops_low_p_before_grounding_and_records_provenance(tmp_path,
     (pf_drop,) = [c for c in result.grounding_filtered_candidates if c.dropped_by == "prefilter"]
     assert (pf_drop.risk_id, pf_drop.score, pf_drop.reason, pf_drop.accepted_by) == ("R-drop", 0.03, "p<=0.10", "rrf")
     assert result.decision_calls is not None and len(result.decision_calls) == 1
-    assert result.decision_calls[0].synthesized is True
+    assert result.decision_calls[0].requests[0]["synthesized"] is True
+    assert result.decision_calls[0].responses is None
     assert result.decision_calls[0].decision is not None
     assert result.decision_calls[0].decision.rule_id == "drop-threshold/1"
     assert result.metadata["prefilter"]["threshold"] == 0.10
@@ -267,8 +268,9 @@ def test_prefilter_end_to_end_with_real_http_assessor_and_exchange_isolation(tmp
     assert seen_ids == [["R-1", "R-3"]]
     assert result.decision_calls is not None
     rec = result.decision_calls[0]
-    assert rec.synthesized is False
-    assert isinstance(rec.request, list) and len(rec.request) == 2
+    assert isinstance(rec.requests, list) and len(rec.requests) == 2
+    assert all("synthesized" not in req for req in rec.requests)
+    assert rec.responses is not None and len(rec.responses) == 2
     assert result.metadata["prefilter"]["endpoint_host"] == "localhost"
 
 
@@ -287,5 +289,5 @@ def test_prefilter_exchange_request_is_deep_copied(tmp_path, mock_config, monkey
 
     result = _run(tmp_path, mock_config, monkeypatch, ["R-1"], grounded={"R-1"}, prefilter=pf)
     assert result.decision_calls is not None
-    result.decision_calls[0].request[0]["items"][0]["id"] = "MUTATED"
+    result.decision_calls[0].requests[0]["items"][0]["id"] = "MUTATED"
     assert shared_exchange["requests"][0]["items"][0]["id"] == "R-1"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import textwrap
 from pathlib import Path
 
@@ -8,6 +9,7 @@ import pytest
 from asago_policy_mapper.extract.annotate import (
     _find_span_in_chunk,
     _locate_evidence,
+    _locate_risk_evidence,
     _map_normalized_offsets,
     _normalize,
     _overlaps_existing,
@@ -145,29 +147,87 @@ class TestLocateEvidence:
     def _make_chunks(self, texts: list[str]) -> list[Chunk]:
         return [Chunk(text=t, source="test.txt", index=i) for i, t in enumerate(texts)]
 
-    def test_found_at_hinted_index(self):
-        chunks = self._make_chunks(["aaa bbb ccc", "ddd eee fff", "ggg hhh iii"])
-        ci, start, end, is_fuzzy = _locate_evidence("eee fff", 1, chunks)
-        assert ci == 1
-        assert chunks[ci].text[start:end] == "eee fff"
+    @pytest.mark.parametrize(
+        ("quote", "hint", "texts", "expected_ci", "expected_slice"),
+        [
+            pytest.param("eee fff", 1, ["aaa bbb ccc", "ddd eee fff", "ggg hhh iii"], 1, "eee fff", id="hinted"),
+            pytest.param("aaa bbb", 0, ["aaa bbb ccc", "aaa bbb ccc"], 0, "aaa bbb", id="hint-zero"),
+            pytest.param("ddd eee", -5, ["aaa bbb ccc", "ddd eee fff"], 1, "ddd eee", id="hint-negative"),
+            pytest.param("aaa bbb", 1, ["aaa bbb", "aaa bbb"], 1, "aaa bbb", id="hint-wins-duplicate"),
+            pytest.param("ddd eee", 2, ["aaa bbb", "ddd eee"], 1, "ddd eee", id="hint-equal-len"),
+            pytest.param("ggg hhh", 0, ["aaa bbb ccc", "ddd eee fff", "ggg hhh iii"], 2, "ggg hhh", id="wrong-hint"),
+            pytest.param("zzz yyy xxx www", 0, ["aaa bbb", "ccc ddd"], 0, "", id="not-found"),
+            pytest.param("aaa bbb", 99, ["aaa bbb ccc"], 0, "aaa bbb", id="hint-out-of-range"),
+            pytest.param("eee fff", None, ["aaa bbb ccc", "ddd eee fff", "ggg hhh iii"], 1, "eee fff", id="none-hint"),
+            pytest.param("zzz yyy", None, ["aaa bbb", "ccc ddd"], 0, "", id="none-hint-not-found"),
+            pytest.param("aaa bbb", None, ["aaa bbb ccc", "ddd eee fff"], 0, "aaa bbb", id="none-hint-first"),
+        ],
+    )
+    def test_locate_evidence_cases(self, quote, hint, texts, expected_ci, expected_slice):
+        chunks = self._make_chunks(texts)
+        ci, start, end, _ = _locate_evidence(quote, hint, chunks)
+        assert ci == expected_ci
+        assert chunks[ci].text[start:end] == expected_slice
 
-    def test_wrong_hint_found_elsewhere(self):
-        chunks = self._make_chunks(["aaa bbb ccc", "ddd eee fff", "ggg hhh iii"])
-        ci, start, end, is_fuzzy = _locate_evidence("ggg hhh", 0, chunks)
-        assert ci == 2
-        assert start < end
+    def test_custom_threshold_used_on_direct_probe(self, monkeypatch):
+        import asago_policy_mapper.extract.annotate as ann
 
-    def test_not_found_anywhere(self):
-        chunks = self._make_chunks(["aaa bbb", "ccc ddd"])
-        ci, start, end, is_fuzzy = _locate_evidence("zzz yyy xxx www", 0, chunks)
-        assert start == 0
-        assert end == 0
+        recorded: list[float] = []
+        monkeypatch.setattr(
+            ann,
+            "_find_span_in_chunk",
+            lambda text, _ct, fuzzy_threshold=0.8: (recorded.append(fuzzy_threshold), (0, len(text), False))[1],
+        )
+        _locate_evidence("aaa bbb", 0, self._make_chunks(["aaa bbb ccc"]), fuzzy_threshold=0.5)
+        assert recorded == [0.5]
 
-    def test_hint_out_of_range(self):
-        chunks = self._make_chunks(["aaa bbb ccc"])
-        ci, start, end, is_fuzzy = _locate_evidence("aaa bbb", 99, chunks)
-        assert ci == 0
-        assert chunks[ci].text[start:end] == "aaa bbb"
+
+class TestLocateRiskEvidence:
+    @pytest.mark.parametrize(
+        ("evidence_entry", "texts"),
+        [
+            pytest.param(
+                {"text": "shared quote", "document": "p.txt", "chunk_index": 1},
+                ["shared quote appears here", "shared quote appears here"],
+                id="chunk-index-wins-duplicate",
+            ),
+            pytest.param(
+                {"text": "shared quote", "document": "p.txt", "chunk_index": 0, "found_chunk_index": 1},
+                ["nothing here", "shared quote"],
+                id="found-chunk-index-wins",
+            ),
+            pytest.param(
+                {
+                    "text": "shared quote",
+                    "document": "p.txt",
+                    "chunk_index": 1,
+                    "found_chunk_index": None,
+                    "verification": "not_found",
+                },
+                ["shared quote appears here", "shared quote"],
+                id="null-found-chunk-falls-back",
+            ),
+            pytest.param(
+                {"text": "found only here", "document": "p.txt", "chunk_index": None},
+                ["nothing here", "the quote is found only here"],
+                id="none-chunk-index-scans",
+            ),
+            pytest.param(
+                {"text": "target text", "document": "p.txt"},
+                ["nothing", "target text"],
+                id="missing-chunk-index-scans",
+            ),
+        ],
+    )
+    def test_locate_risk_evidence_hints(self, evidence_entry, texts):
+        chunks = [Chunk(text=t, source="p.txt", index=i) for i, t in enumerate(texts)]
+        data = {
+            "risks": [{"risk_id": "r1", "risk_name": "Risk", "risk_description": "Desc", "evidence": [evidence_entry]}]
+        }
+        annotations: dict[int, list[dict]] = {0: [], 1: []}
+        totals = _locate_risk_evidence(data, chunks, annotations, [])
+        assert annotations[1] and not annotations[0]
+        assert totals[1] == 1
 
 
 class TestPrepareAnnotationData:
@@ -271,6 +331,38 @@ class TestPrepareAnnotationData:
                 assert "taxonomy" in ann
                 assert "confidence" in ann
                 assert "causal_chain" in ann
+
+    def test_null_confidence_passes_through(self, source_file: Path, extraction_data: dict):
+        data = json.loads(json.dumps(extraction_data))
+        for risk in data["risks"]:
+            risk["confidence"] = None
+        result = prepare_annotation_data(data, source_file)
+
+        all_annotations = [a for c in result["chunks"] for a in c["annotations"]]
+        assert all_annotations
+        for ann in all_annotations:
+            # an unmeasured score stays null instead of degrading to 0.0
+            assert ann["confidence"] is None
+
+    def test_confidence_source_propagates(self, source_file: Path, extraction_data: dict):
+        data = json.loads(json.dumps(extraction_data))
+        data["risks"][0]["confidence_source"] = "rrf"
+        data["risks"][1]["confidence_source"] = "cross_encoder"
+        result = prepare_annotation_data(data, source_file)
+
+        all_annotations = [a for c in result["chunks"] for a in c["annotations"]]
+        by_risk = {a["risk_id"]: a for a in all_annotations}
+        assert by_risk["risk-transparency"]["confidence_source"] == "rrf"
+        assert by_risk["risk-privacy"]["confidence_source"] == "cross_encoder"
+
+    def test_missing_confidence_source_defaults_to_none(self, source_file: Path, extraction_data: dict):
+        result = prepare_annotation_data(extraction_data, source_file)
+
+        all_annotations = [a for c in result["chunks"] for a in c["annotations"]]
+        assert all_annotations
+        # pre-0.4 runs lack the field; the report treats them as unsourced
+        for ann in all_annotations:
+            assert ann["confidence_source"] == "none"
 
     def test_causal_chain_populated(self, source_file: Path, extraction_data: dict):
         result = prepare_annotation_data(extraction_data, source_file)

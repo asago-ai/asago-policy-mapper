@@ -46,10 +46,13 @@ class _ProfileBase(BaseModel):
         return DEFAULT_THRESHOLD if value is None else value
 
 
-class HttpPrefilterProfile(_ProfileBase):
-    """Validated YAML profile for an HTTP probability prefilter endpoint."""
+class _HttpProfileBase(_ProfileBase):
+    """Shared validation rules for HTTP-backed prefilter profiles.
 
-    provider: Literal["http"] = "http"
+    Every HTTP profile declares ``base_url``, ``model``, and ``api_key_env``
+    explicitly so confidential policy text is never sent to a hidden default host.
+    """
+
     base_url: NonEmptyStrictStr
     model: NonEmptyStrictStr
     api_key_env: NonEmptyStrictStr
@@ -62,7 +65,42 @@ class HttpPrefilterProfile(_ProfileBase):
         return _validate_http_url(value)
 
 
-PrefilterProfile = HttpPrefilterProfile
+class HttpPrefilterProfile(_HttpProfileBase):
+    """Validated YAML profile for a generic HTTP probability prefilter endpoint."""
+
+    provider: Literal["http"] = "http"
+
+
+class JevPrefilterProfile(_HttpProfileBase):
+    """Validated YAML profile for a Jev / System One Noul prefilter endpoint."""
+
+    provider: Literal["jev"] = "jev"
+
+
+class OpenAIPrefilterProfile(_HttpProfileBase):
+    """Validated YAML profile for an OpenAI Decisions prefilter endpoint."""
+
+    provider: Literal["openai"] = "openai"
+
+
+class GeminiPrefilterProfile(_HttpProfileBase):
+    """Validated YAML profile for a Gemini Decisions prefilter endpoint."""
+
+    provider: Literal["gemini"] = "gemini"
+
+
+class LayaPrefilterProfile(_ProfileBase):
+    """Validated YAML profile for the local in-process Laya prefilter provider."""
+
+    provider: Literal["laya"] = "laya"
+    model: NonEmptyStrictStr = "aac6fef/laya-multilingual-mlx"
+    max_batch: Annotated[int, Strict(), Field(ge=1)] = 16
+
+
+PrefilterProfile = Annotated[
+    HttpPrefilterProfile | JevPrefilterProfile | OpenAIPrefilterProfile | GeminiPrefilterProfile | LayaPrefilterProfile,
+    Field(discriminator="provider"),
+]
 _PROFILE_ADAPTER: TypeAdapter[PrefilterProfile] = TypeAdapter(PrefilterProfile)
 
 
@@ -89,6 +127,11 @@ def build_prefilter_assessor(
     transport=None,
 ) -> Assessor:
     """Construct the probability ``Assessor`` for a validated profile, resolving its API key."""
+    if isinstance(profile, LayaPrefilterProfile):
+        from asago_policy_mapper.assessors.laya import LayaModelConfig, LayaProbabilityAssessor
+
+        return LayaProbabilityAssessor(LayaModelConfig(model=profile.model, max_batch=profile.max_batch))
+
     from asago_policy_mapper.assessors._common import is_local_host
     from asago_policy_mapper.assessors.http_probability import HttpProbabilityAssessor, ProbabilityEndpoint
 
@@ -99,6 +142,19 @@ def build_prefilter_assessor(
             f"endpoint {profile.base_url!r} is offsite and {profile.api_key_env} is unset; "
             "set the variable or point base_url at a local endpoint"
         )
+    assessor_cls: type[HttpProbabilityAssessor] = HttpProbabilityAssessor
+    if isinstance(profile, JevPrefilterProfile):
+        from asago_policy_mapper.assessors.jev import JevProbabilityAssessor
+
+        assessor_cls = JevProbabilityAssessor
+    elif isinstance(profile, OpenAIPrefilterProfile):
+        from asago_policy_mapper.assessors.openai_decisions import OpenAIDecisionsAssessor
+
+        assessor_cls = OpenAIDecisionsAssessor
+    elif isinstance(profile, GeminiPrefilterProfile):
+        from asago_policy_mapper.assessors.gemini_decisions import GeminiDecisionsAssessor
+
+        assessor_cls = GeminiDecisionsAssessor
     endpoint = ProbabilityEndpoint(
         base_url=profile.base_url,
         model=profile.model,
@@ -106,7 +162,7 @@ def build_prefilter_assessor(
         timeout_s=float(profile.timeout_s),
         max_batch=profile.max_batch,
     )
-    return HttpProbabilityAssessor(endpoint, api_key=api_key, transport=transport)
+    return assessor_cls(endpoint, api_key=api_key, transport=transport)
 
 
 def build_prefilter(

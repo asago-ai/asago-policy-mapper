@@ -1,9 +1,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
+from typing_extensions import TypedDict
+
+
+def _reject_nan(value: float | None) -> float | None:
+    """Reject NaN scores: they break deterministic ordering keys. None passes through."""
+    if value is not None and value != value:
+        raise ValueError("score must not be NaN")
+    return value
+
+
+ACCEPTED_BY = Literal[
+    "rank",
+    "threshold",
+    "rrf",
+    "query_gen",
+    "llm_judge",
+    "auto_promoted",
+    "expansion",
+]
 
 
 class ScoredCandidate(BaseModel):
@@ -14,6 +33,11 @@ class ScoredCandidate(BaseModel):
     embedding_distance: float = 0.0
     cross_encoder_score: float = 0.0
     rrf_score: float = 0.0
+    rerank_source: Literal["cross_encoder", "colbert"] | None = None
+    rerank_unscored: bool = False
+    accepted_by: ACCEPTED_BY | None = None
+
+    _reject_nan_score = field_validator("cross_encoder_score")(_reject_nan)
 
 
 DPV_RISK_CONTROLS = Literal[
@@ -45,16 +69,46 @@ class EvidenceSpan(BaseModel):
     document: str
     page: int | None = None
     section: str | None = None
-    chunk_index: int
+    chunk_index: int | None
     sentence_index: int = 0
     cross_encoder_score: float = 0.0
+    verification: Literal["verified", "normalized", "not_found"] | None = None
+    found_chunk_index: int | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def text_length(self) -> int:
+        return len(self.text)
+
+    _reject_nan_score = field_validator("cross_encoder_score")(_reject_nan)
 
 
 class RetrievalScores(BaseModel):
     bm25_rank: int
     embedding_distance: float
-    cross_encoder_score: float
+    cross_encoder_score: float | None
+    cross_encoder_source: Literal["cross_encoder", "colbert"] | None = None
     rrf_score: float
+
+
+RERANKER_CONFIDENCE_SOURCES = frozenset({"cross_encoder", "colbert"})
+CONFIDENCE_FOLLOWS_MEASUREMENT = frozenset({"cross_encoder", "colbert", "none"})
+
+
+class CatalogCausalProvenance(TypedDict):
+    """A causal field supplied by the built-in YAML catalog tables."""
+
+    source: Literal["catalog"]
+    risk_id: str
+
+
+class GeneratedCausalProvenance(TypedDict):
+    """A causal field supplied by LLM causal synthesis."""
+
+    source: Literal["generated"]
+
+
+CausalProvenanceValue = CatalogCausalProvenance | GeneratedCausalProvenance
 
 
 class RiskMatch(BaseModel):
@@ -62,9 +116,10 @@ class RiskMatch(BaseModel):
     risk_name: str
     risk_description: str
     taxonomy: str = ""
-    confidence: float
+    confidence: float | None
+    confidence_source: Literal["cross_encoder", "colbert", "rrf", "none"] = "none"
     grounding_confidence: str
-    accepted_by: str
+    accepted_by: ACCEPTED_BY
     evidence: list[EvidenceSpan]
     scores: RetrievalScores
     mitigations: list[MitigationRef] = []
@@ -73,6 +128,31 @@ class RiskMatch(BaseModel):
     vulnerability: str | None = None
     consequence: str | None = None
     impact: str | None = None
+    scores_inherited_from: str | None = None
+    causal_status: (
+        Literal[
+            "generated",
+            "no_evidence",
+            "empty_answer",
+            "validation_exhausted",
+            "disabled_synthesis_off",
+            "disabled_no_client",
+            "disabled_no_grounding",
+        ]
+        | None
+    ) = None
+    causal_provenance: dict[str, CausalProvenanceValue] = {}
+
+    _reject_nan_confidence = field_validator("confidence")(_reject_nan)
+
+    @model_validator(mode="after")
+    def _confidence_needs_a_source(self) -> RiskMatch:
+        if self.confidence is not None and self.confidence_source == "none":
+            raise ValueError(
+                "numeric confidence requires a confidence_source other than 'none' "
+                f"(risk {self.risk_id} has confidence={self.confidence})"
+            )
+        return self
 
 
 class RetrievalStats(BaseModel):
@@ -97,6 +177,7 @@ class ChunkSummary(BaseModel):
     borderline: int
     discarded: int
     bm25_rescued: int = 0
+    rerank_unscored: int = 0
     accepted_risk_ids: list[str] = []
 
 
@@ -140,7 +221,7 @@ class FilteredCandidate(BaseModel):
     risk_id: str
     risk_name: str
     taxonomy: str = ""
-    cross_encoder_score: float
+    cross_encoder_score: float | None
     rrf_score: float = 0.0
     bm25_rank: int = 0
     accepted_by: str
@@ -151,17 +232,26 @@ class FilteredCandidate(BaseModel):
 
 
 class DecisionCallRecord(BaseModel):
-    """One decision-stage call: request body, decision log, and synthesized flag."""
+    """One decision-stage call: request bodies, optional response readouts, and decision log."""
 
     stage: str
     chunk_index: int
-    request: dict | list
+    requests: list[Any]
     decision: DecisionLog | None = None
-    synthesized: bool = False
+    responses: list[Any] | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class RemovedVariantGroup(BaseModel):
+    """A collapsed variant group that variant grounding removed from the output."""
+
+    parent_id: str
+    stage: Literal["grounding", "expansion"]
+    reason: Literal["no_variant_grounded", "no_parent_evidence"]
+    attempted_variant_ids: list[str]
 
 
 class ExtractionResult(BaseModel):
-    version: str = "0.3"
+    version: str = "0.4"
     risks: list[RiskMatch]
     source_documents: list[str]
     token_usage: dict = {}
@@ -171,6 +261,7 @@ class ExtractionResult(BaseModel):
     llm_calls: list[LLMCallRecord] = []
     grounding_filtered_candidates: list[FilteredCandidate] = []
     decision_calls: list[DecisionCallRecord] | None = Field(default=None, exclude_if=lambda v: v is None)
+    removed_variant_groups: list[RemovedVariantGroup] = Field(default_factory=list, exclude_if=lambda v: not v)
     eval: dict | None = None
 
 
@@ -201,6 +292,17 @@ class _CausalChain(BaseModel):
 
 class _CausalChains(BaseModel):
     items: list[_CausalChain]
+
+
+CausalSynthesisStatus = Literal["generated", "no_evidence", "empty_answer", "validation_exhausted"]
+
+
+@dataclass
+class CausalSynthesisResult:
+    """Result of one causal-synthesis attempt with its outcome status."""
+
+    status: CausalSynthesisStatus
+    chain: _CausalChain | None = None
 
 
 @dataclass
