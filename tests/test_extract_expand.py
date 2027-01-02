@@ -229,6 +229,15 @@ def test_expand_with_siblings_no_duplicates():
     assert result[0].risk_id == "R-003"
 
 
+def test_expand_with_siblings_falls_back_to_variant_parent():
+    result = expand_with_siblings(
+        {"R-001---v1"},
+        {"R-001": {"R-002"}},
+        {"R-002": {"name": "Risk Two", "description": "Desc two"}},
+    )
+    assert [(er.risk_id, er.source_risk_id) for er in result] == [("R-002", "R-001---v1")]
+
+
 # ---------------------------------------------------------------------------
 # group_for_grounding
 # ---------------------------------------------------------------------------
