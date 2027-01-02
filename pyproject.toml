@@ -6,6 +6,7 @@ requires-python = ">=3.11,<3.14"
 dependencies = [
     "openai>=1.0",
     "pydantic>=2.12",
+    "typing-extensions>=4.14.1",
     "typer>=0.12",
     "pyyaml>=6.0",
     "jinja2>=3.1",
@@ -62,7 +63,7 @@ check_untyped_defs = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["rank_bm25.*", "ai_atlas_nexus.*"]
+module = ["rank_bm25.*", "ai_atlas_nexus.*", "laya_mlx.*"]
 ignore_missing_imports = true
 
 [tool.ruff]

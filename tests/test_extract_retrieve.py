@@ -335,6 +335,20 @@ def test_classify_by_rank_floor_discards():
     assert [c.risk_id for c in discarded] == ["R-002"]
 
 
+def test_classify_by_rank_bm25_rescues_past_judge_cutoff():
+    candidates = [
+        ScoredCandidate(risk_id="R-001", risk_name="A", risk_description="a", cross_encoder_score=0.90, bm25_rank=5),
+        ScoredCandidate(risk_id="R-002", risk_name="B", risk_description="b", cross_encoder_score=0.80, bm25_rank=6),
+        ScoredCandidate(risk_id="R-003", risk_name="C", risk_description="c", cross_encoder_score=0.70, bm25_rank=1),
+    ]
+    accepted, borderline, discarded = classify_by_rank(
+        candidates, top_n_accept=1, top_n_judge=1, min_score_floor=0.50, bm25_rescue_rank=2
+    )
+    assert [c.risk_id for c in accepted] == ["R-001"]
+    assert [c.risk_id for c in borderline] == ["R-002", "R-003"]
+    assert discarded == []
+
+
 def test_classify_by_threshold_accepts_above_high():
     candidates = [
         ScoredCandidate(risk_id="R-001", risk_name="A", risk_description="a", cross_encoder_score=0.90),

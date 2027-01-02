@@ -260,3 +260,28 @@ def test_plan_warnings(cfg, explicit, expected_warnings):
         baseline.grounding,
         baseline.llm_stages,
     )
+
+
+_NO_LLM = RetrievalConfig(no_judge=True, no_grounding=True, query_gen=False, expand_siblings=False)
+
+
+def test_explicit_auto_scope_warns_when_no_llm_stage_runs():
+    plan = resolve_plan(_NO_LLM, prefilter=False, explicit=frozenset({"--scope"}), scope="auto")
+
+    assert plan.scope == "auto"
+    assert any("--scope auto needs an LLM client" in w for w in plan.warnings)
+
+
+@pytest.mark.parametrize(
+    ("cfg", "explicit", "scope"),
+    [
+        (_NO_LLM, frozenset(), "auto"),
+        (_NO_LLM, frozenset({"--scope"}), "general"),
+        (_NO_LLM, frozenset({"--scope"}), "agentic"),
+        (RetrievalConfig(), frozenset({"--scope"}), "auto"),
+    ],
+)
+def test_scope_warning_absent_when_not_applicable(cfg, explicit, scope):
+    plan = resolve_plan(cfg, prefilter=False, explicit=explicit, scope=scope)
+
+    assert not any("--scope" in w for w in plan.warnings)

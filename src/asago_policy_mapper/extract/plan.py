@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from asago_policy_mapper.extract.models import RetrievalConfig
+from asago_policy_mapper.extract.scope import ScopeRequest
 
 RRF_MIN_SCORE_ERROR = "--rrf-min-score must not be negative: it is a floor, never a ceiling"
 
@@ -36,6 +37,7 @@ class RunPlan:
     judge_context_tokens: int
     llm_stages: tuple[str, ...]
     warnings: tuple[str, ...]
+    scope: ScopeRequest = "auto"
 
     @property
     def needs_llm(self) -> bool:
@@ -43,7 +45,9 @@ class RunPlan:
         return bool(self.llm_stages)
 
 
-def resolve_plan(retrieval: RetrievalConfig, *, prefilter: bool, explicit: frozenset[str]) -> RunPlan:
+def resolve_plan(
+    retrieval: RetrievalConfig, *, prefilter: bool, explicit: frozenset[str], scope: ScopeRequest = "auto"
+) -> RunPlan:
     """Resolve the effective run plan for one combination of options."""
     judge = _resolve_judge(retrieval)
     grounding = not retrieval.no_grounding
@@ -58,7 +62,8 @@ def resolve_plan(retrieval: RetrievalConfig, *, prefilter: bool, explicit: froze
         prefilter=prefilter and grounding,
         judge_context_tokens=retrieval.judge_context_tokens,
         llm_stages=_resolve_llm_stages(retrieval, judge),
-        warnings=_resolve_warnings(retrieval, judge, explicit),
+        warnings=_resolve_warnings(retrieval, judge, explicit, scope),
+        scope=scope,
     )
 
 
@@ -91,7 +96,10 @@ def _resolve_llm_stages(retrieval: RetrievalConfig, judge: Literal["llm", "auto_
 
 
 def _resolve_warnings(
-    retrieval: RetrievalConfig, judge: Literal["llm", "auto_promote", "none"], explicit: frozenset[str]
+    retrieval: RetrievalConfig,
+    judge: Literal["llm", "auto_promote", "none"],
+    explicit: frozenset[str],
+    scope: ScopeRequest,
 ) -> tuple[str, ...]:
     warnings: list[str] = []
     if "--no-judge" in explicit and judge == "none":
@@ -101,6 +109,11 @@ def _resolve_warnings(
     warnings.extend(_rrf_min_score_warnings(retrieval, explicit))
     if "--judge-context-tokens" in explicit and judge != "llm":
         warnings.append("--judge-context-tokens is unused: the judge does not run as an LLM stage")
+    if "--scope" in explicit and scope == "auto" and not _resolve_llm_stages(retrieval, judge):
+        warnings.append(
+            "--scope auto needs an LLM client to classify the document: no LLM stage runs, "
+            "so agentic risks are kept (scope source: fallback)"
+        )
     return tuple(warnings)
 
 
