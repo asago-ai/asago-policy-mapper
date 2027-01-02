@@ -11,7 +11,7 @@ from asago_policy_mapper.extract.querygen import (
     generate_queries,
     group_chunks,
 )
-from asago_policy_mapper.llm import CallOutcome
+from asago_policy_mapper.llm import CallOutcome, TokenTracker
 
 
 def test_retrieval_config_query_gen_default_true():
@@ -234,6 +234,57 @@ def test_generate_queries_fallback_on_failure():
     assert len(results) == 1
     assert results[0].chunk_indices == [1]
     assert fallback_indices == [0]
+
+
+def test_generate_queries_fallback_records_incident():
+    """A failed group is recorded as a query_gen_fallback incident, not only logged."""
+    chunks = [
+        Chunk(text="Privacy concerns in AI", source="doc.pdf", index=0, section="A"),
+        Chunk(text="Security risks in ML", source="doc.pdf", index=1, section="A"),
+        Chunk(text="Bias in hiring", source="doc.pdf", index=2, section="B"),
+    ]
+    groups = [
+        ChunkGroup(chunk_indices=[0, 1], section="A"),
+        ChunkGroup(chunk_indices=[2], section="B"),
+    ]
+
+    class RateLimited(Exception):
+        pass
+
+    def fail_group_a(**kwargs):
+        text = "".join(m.get("content", "") for m in kwargs.get("messages", []) if isinstance(m, dict))
+        if "Privacy concerns" in text:
+            raise RateLimited("Rate limit reached for tokens per day " + "x" * 1000)
+        return CallOutcome(GeneratedQueries(queries=["query for B"]))
+
+    client = stage_mock_client()
+    client.complete = MagicMock(side_effect=fail_group_a)
+    client.tracker = TokenTracker()
+
+    _, fallback_indices = generate_queries(chunks, groups, client, "test-model", return_fallbacks=True)
+
+    assert fallback_indices == [0, 1]
+    incidents = client.tracker.to_dict()["incidents"]
+    assert len(incidents) == 1
+    incident = incidents[0]
+    assert incident["kind"] == "query_gen_fallback"
+    assert incident["stage"] == "query_gen"
+    assert incident["chunk_indices"] == [0, 1]
+    assert incident["section"] == "A"
+    assert incident["error_type"] == "RateLimited"
+    assert "Rate limit reached" in incident["detail"]
+    assert len(incident["detail"]) < 600
+
+
+def test_generate_queries_success_records_no_incident():
+    chunks = [Chunk(text="Privacy concerns in AI", source="doc.pdf", index=0, section="A")]
+    client = stage_mock_client()
+    client.complete.return_value = CallOutcome(GeneratedQueries(queries=["q"]))
+    client.tracker = TokenTracker()
+
+    generate_queries(chunks, [ChunkGroup(chunk_indices=[0], section="A")], client, "test-model")
+
+    assert client.tracker.incidents == []
 
 
 def test_generate_queries_bad_stage_name_fails_loudly():
