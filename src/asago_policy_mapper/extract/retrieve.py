@@ -113,6 +113,23 @@ def _join_context(chunks: list[Chunk], ordered: list[int]) -> str:
     return "\n\n".join(parts)
 
 
+def build_chunk_context_indices(
+    chunks: list[Chunk],
+    max_context_tokens: int = 1024,
+    only: set[int] | None = None,
+) -> list[list[int]]:
+    """Return, per chunk, the ordered chunk indices included in its enriched context."""
+    indices: list[list[int]] = []
+    for i, chunk in enumerate(chunks):
+        if only is not None and i not in only:
+            indices.append([])
+            continue
+        budget = max_context_tokens - len(chunk.text.split())
+        before_indices, after_indices, _ = _expand_neighbor_indices(chunks, i, budget)
+        indices.append(before_indices + [i] + after_indices)
+    return indices
+
+
 def build_chunk_contexts(
     chunks: list[Chunk],
     max_context_tokens: int = 1024,
@@ -123,19 +140,7 @@ def build_chunk_contexts(
     ``only`` builds contexts for those chunk indexes alone (the others get
     empty strings); neighbors still resolve against the full chunk list.
     """
-    contexts: list[str] = []
-    for i, chunk in enumerate(chunks):
-        if only is not None and i not in only:
-            contexts.append("")
-            continue
-        core_tokens = len(chunk.text.split())
-        budget = max_context_tokens - core_tokens
-
-        before_indices, after_indices, _ = _expand_neighbor_indices(chunks, i, budget)
-        ordered = before_indices + [i] + after_indices
-        contexts.append(_join_context(chunks, ordered))
-
-    return contexts
+    return [_join_context(chunks, ordered) for ordered in build_chunk_context_indices(chunks, max_context_tokens, only)]
 
 
 def build_padded_text(
@@ -407,6 +412,15 @@ class ChunkResult:
     stats: dict
 
 
+class PipelineInvariantError(RuntimeError):
+    """A pipeline stage received state that earlier stages guarantee impossible."""
+
+
+def _stamp_accepted_by(candidates: list[ScoredCandidate], label: str) -> list[ScoredCandidate]:
+    """Return copies of candidates stamped with how each was selected."""
+    return [c.model_copy(update={"accepted_by": label}) for c in candidates]
+
+
 def retrieve_chunk(
     chunks: list[Chunk],
     chunk_index: int,
@@ -439,7 +453,7 @@ def retrieve_chunk(
             source=chunk.source,
             page=chunk.page,
             section=chunk.section,
-            accepted=candidates,
+            accepted=_stamp_accepted_by(candidates, "rrf"),
             borderline=[],
             borderline_judged=[],
             stats={
@@ -464,13 +478,14 @@ def retrieve_chunk(
     bm25_rescued = sum(
         1 for c in borderline if c.cross_encoder_score < floor and c.bm25_rank > 0 and c.bm25_rank <= bm25_rescue_rank
     )
+    accepted_by = "threshold" if threshold_high is not None else "rank"
     return ChunkResult(
         chunk_index=chunk_index,
         source=chunk.source,
         page=chunk.page,
         section=chunk.section,
-        accepted=accepted,
-        borderline=borderline,
+        accepted=_stamp_accepted_by(accepted, accepted_by),
+        borderline=_stamp_accepted_by(borderline, accepted_by),
         borderline_judged=[],
         stats={
             "candidates_retrieved": len(candidates),
@@ -494,8 +509,11 @@ def _stage_context(chunk_contexts: Sequence[str], chunk_index: int, chunks: Sequ
     return _stage_context_value(context, chunk)
 
 
-def determine_accepted_by(candidate, *, borderline_judged, use_cross_encoder, no_judge):
-    """Label how a candidate entered grounding."""
-    if candidate in borderline_judged:
-        return "auto_promoted" if no_judge else "llm_judge"
-    return "threshold" if use_cross_encoder else "rrf"
+def determine_accepted_by(candidate):
+    """Return the selection label stamped on ``candidate`` or raise ``PipelineInvariantError``."""
+    if candidate.accepted_by is not None:
+        return candidate.accepted_by
+    raise PipelineInvariantError(
+        f"candidate {candidate.risk_id} reached acceptance without a selection label; "
+        "retrieval, query generation and the judge must stamp every accepted candidate"
+    )

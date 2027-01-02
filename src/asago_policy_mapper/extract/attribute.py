@@ -4,6 +4,7 @@ import logging
 import time
 
 from asago_policy_mapper.extract.calllog import next_call_number
+from asago_policy_mapper.extract.evidence import locate_quote
 from asago_policy_mapper.extract.models import (
     EvidenceSpan,
     LLMCallRecord,
@@ -46,23 +47,32 @@ def _verdicts_to_result(
     chunk_index: int,
     page: int | None,
     section: str | None,
+    source_windows=None,
 ) -> dict[str, tuple[list[EvidenceSpan], str]]:
     """Filter grounded verdicts to their risk ids and quote evidence spans."""
     result: dict[str, tuple[list[EvidenceSpan], str]] = {}
     for v in verdicts:
         if not v.grounded or v.risk_id not in batch_ids:
             continue
-        spans = [
-            EvidenceSpan(
-                text=quote,
-                document=document,
-                page=page,
-                section=section,
-                chunk_index=chunk_index,
+        spans = []
+        for quote in v.quotes:
+            if not quote.strip():
+                continue
+            verification = None
+            found_chunk_index = None
+            if source_windows is not None:
+                verification, found_chunk_index = locate_quote(quote, source_windows, preferred_index=chunk_index)
+            spans.append(
+                EvidenceSpan(
+                    text=quote,
+                    document=document,
+                    page=page,
+                    section=section,
+                    chunk_index=chunk_index,
+                    verification=verification,
+                    found_chunk_index=found_chunk_index,
+                )
             )
-            for quote in v.quotes
-            if quote.strip()
-        ]
         if spans:
             result[v.risk_id] = (spans, v.confidence)
     return result
@@ -96,6 +106,62 @@ def _record_grounding_call(
     )
 
 
+def _batch_items(items: list, max_batch_size: int) -> list[list]:
+    """Split ``items`` into chunks of ``max_batch_size`` (or a single batch if disabled)."""
+    if max_batch_size > 0 and len(items) > max_batch_size:
+        return [items[i : i + max_batch_size] for i in range(0, len(items), max_batch_size)]
+    return [items]
+
+
+def _ground_evidence_batch(
+    chunk_text: str,
+    batch: list[ScoredCandidate],
+    client,
+    model: str,
+    document: str,
+    chunk_index: int,
+    page: int | None,
+    section: str | None,
+    records: list[LLMCallRecord] | None,
+    source_windows,
+) -> dict[str, tuple[list[EvidenceSpan], str]]:
+    messages = render_prompt(
+        "ground_evidence",
+        {
+            "chunk_text": chunk_text,
+            "risks": [
+                {"risk_id": c.risk_id, "risk_name": c.risk_name, "risk_description": c.risk_description} for c in batch
+            ],
+        },
+    )
+    t0 = time.time()
+    outcome = client.for_stage("grounding").complete(
+        model=model,
+        response_model=_RiskEvidenceList,
+        messages=messages,
+    )
+    verdicts = outcome.value.items
+    duration_ms = (time.time() - t0) * 1000
+
+    batch_ids = {c.risk_id for c in batch}
+    grounded = _verdicts_to_result(
+        verdicts, batch_ids, document, chunk_index, page, section, source_windows=source_windows
+    )
+    if records is not None:
+        _record_grounding_call(
+            records,
+            chunk_index=chunk_index,
+            risk_ids=[c.risk_id for c in batch],
+            messages=messages,
+            verdicts=verdicts,
+            duration_ms=duration_ms,
+            grounded_count=sum(v.grounded and v.risk_id in batch_ids for v in verdicts),
+            batch_size=len(batch),
+            prompt_shortenings=outcome.shortenings,
+        )
+    return grounded
+
+
 def ground_and_extract_evidence(
     chunk_text: str,
     candidates: list[ScoredCandidate],
@@ -108,58 +174,17 @@ def ground_and_extract_evidence(
     *,
     records: list[LLMCallRecord] | None = None,
     max_batch_size: int = 0,
+    source_windows=None,
 ) -> dict[str, tuple[list[EvidenceSpan], str]]:
     if not candidates:
         return {}
-
-    if max_batch_size > 0 and len(candidates) > max_batch_size:
-        batches = [candidates[i : i + max_batch_size] for i in range(0, len(candidates), max_batch_size)]
-    else:
-        batches = [candidates]
-
     result: dict[str, tuple[list[EvidenceSpan], str]] = {}
-
-    for batch in batches:
-        messages = render_prompt(
-            "ground_evidence",
-            {
-                "chunk_text": chunk_text,
-                "risks": [
-                    {
-                        "risk_id": c.risk_id,
-                        "risk_name": c.risk_name,
-                        "risk_description": c.risk_description,
-                    }
-                    for c in batch
-                ],
-            },
-        )
-
-        t0 = time.time()
-        outcome = client.for_stage("grounding").complete(
-            model=model,
-            response_model=_RiskEvidenceList,
-            messages=messages,
-        )
-        verdicts = outcome.value.items
-        duration_ms = (time.time() - t0) * 1000
-
-        batch_ids = {c.risk_id for c in batch}
-        result.update(_verdicts_to_result(verdicts, batch_ids, document, chunk_index, page, section))
-
-        if records is not None:
-            _record_grounding_call(
-                records,
-                chunk_index=chunk_index,
-                risk_ids=[c.risk_id for c in batch],
-                messages=messages,
-                verdicts=verdicts,
-                duration_ms=duration_ms,
-                grounded_count=sum(v.grounded and v.risk_id in batch_ids for v in verdicts),
-                batch_size=len(batch),
-                prompt_shortenings=outcome.shortenings,
+    for batch in _batch_items(candidates, max_batch_size):
+        result.update(
+            _ground_evidence_batch(
+                chunk_text, batch, client, model, document, chunk_index, page, section, records, source_windows
             )
-
+        )
     return result
 
 
@@ -177,6 +202,7 @@ def ground_variants(
     section: str | None = None,
     *,
     records: list[LLMCallRecord] | None = None,
+    source_windows=None,
 ) -> dict[str, tuple[list[EvidenceSpan], str]]:
     """Ground individual variants after parent-level grounding confirms relevance."""
     if not variants:
@@ -203,7 +229,15 @@ def ground_variants(
     duration_ms = (time.time() - t0) * 1000
 
     variant_ids = {v["risk_id"] for v in variants}
-    result = _verdicts_to_result(verdicts, variant_ids, document, chunk_index, page, section)
+    result = _verdicts_to_result(
+        verdicts,
+        variant_ids,
+        document,
+        chunk_index,
+        page,
+        section,
+        source_windows=source_windows,
+    )
 
     if records is not None:
         number = next_call_number(records, counts=_counts_variant)
@@ -227,23 +261,29 @@ def ground_variants(
 def _group_verdicts_to_result(
     verdicts,
     risk_ids: set[str],
-    document: str,
-    find_chunk_for_quote,
+    locate_in_group,
 ) -> dict[str, tuple[list[EvidenceSpan], str]]:
-    """Filter grounded group verdicts, placing each quote in its chunk."""
+    """Filter grounded group verdicts, placing each quote in its matched chunk."""
     result: dict[str, tuple[list[EvidenceSpan], str]] = {}
     for v in verdicts:
         if not v.grounded or v.risk_id not in risk_ids:
             continue
-        spans = [
-            EvidenceSpan(
-                text=quote,
-                document=document,
-                chunk_index=find_chunk_for_quote(quote),
+        spans = []
+        for quote in v.quotes:
+            if not quote.strip():
+                continue
+            match = locate_in_group(quote)
+            spans.append(
+                EvidenceSpan(
+                    text=quote,
+                    document=match["document"],
+                    page=match["page"],
+                    section=match["section"],
+                    chunk_index=match["chunk_index"],
+                    verification=match["verification"],
+                    found_chunk_index=match["found_chunk_index"],
+                )
             )
-            for quote in v.quotes
-            if quote.strip()
-        ]
         if spans:
             result[v.risk_id] = (spans, v.confidence)
     return result
@@ -277,6 +317,55 @@ def _record_group_call(
     )
 
 
+def _group_fallback_document(chunks: list, valid_indices: list[int], document: str) -> str:
+    """Use the unique chunk source when all valid chunks come from one document, else ``document``."""
+    group_sources = {source for idx in valid_indices if (source := getattr(chunks[idx], "source", None))}
+    return next(iter(group_sources)) if len(group_sources) == 1 else document
+
+
+def _make_group_locator(
+    chunks: list,
+    source_windows: list[tuple[int, str]],
+    document: str,
+    fallback_document: str,
+):
+    def _locate(quote: str) -> dict:
+        verification, found_index = locate_quote(quote, source_windows)
+        if found_index is None:
+            return {
+                "document": fallback_document,
+                "page": None,
+                "section": None,
+                "chunk_index": None,
+                "verification": verification,
+                "found_chunk_index": None,
+            }
+        chunk = chunks[found_index]
+        return {
+            "document": getattr(chunk, "source", None) or document,
+            "page": getattr(chunk, "page", None),
+            "section": getattr(chunk, "section", None),
+            "chunk_index": found_index,
+            "verification": verification,
+            "found_chunk_index": found_index,
+        }
+
+    return _locate
+
+
+def _build_group_passages(chunks: list, chunk_indices: list[int]):
+    valid_indices: list[int] = []
+    passages: list[dict] = []
+    source_windows: list[tuple[int, str]] = []
+    for idx in chunk_indices:
+        if idx < len(chunks):
+            valid_indices.append(idx)
+            text = chunks[idx].text
+            passages.append({"index": idx, "text": text})
+            source_windows.append((idx, text))
+    return valid_indices, passages, source_windows
+
+
 def ground_risk_group(
     chunks: list,
     chunk_indices: list[int],
@@ -291,21 +380,11 @@ def ground_risk_group(
     if not risks or not chunk_indices:
         return {}
 
-    passages = []
-    for idx in chunk_indices:
-        if idx < len(chunks):
-            passages.append({"index": idx, "text": chunks[idx].text})
-
-    if not passages:
+    valid_indices, passages, source_windows = _build_group_passages(chunks, chunk_indices)
+    if not valid_indices:
         return {}
 
-    messages = render_prompt(
-        "ground_group",
-        {
-            "passages": passages,
-            "risks": risks,
-        },
-    )
+    messages = render_prompt("ground_group", {"passages": passages, "risks": risks})
 
     t0 = time.time()
     outcome = client.for_stage("expansion_grounding").complete(
@@ -316,23 +395,19 @@ def ground_risk_group(
     verdicts = outcome.value.items
     duration_ms = (time.time() - t0) * 1000
 
-    risk_ids = {r["risk_id"] for r in risks}
-
-    passage_texts = {idx: chunks[idx].text for idx in chunk_indices if idx < len(chunks)}
-
-    def _find_chunk_for_quote(quote: str) -> int:
-        for idx, text in passage_texts.items():
-            if quote in text:
-                return idx
-        return chunk_indices[0] if chunk_indices else 0
-
-    result = _group_verdicts_to_result(verdicts, risk_ids, document, _find_chunk_for_quote)
+    risk_id_list = [r["risk_id"] for r in risks]
+    fallback_document = _group_fallback_document(chunks, valid_indices, document)
+    result = _group_verdicts_to_result(
+        verdicts,
+        set(risk_id_list),
+        _make_group_locator(chunks, source_windows, document, fallback_document),
+    )
 
     if records is not None:
         _record_group_call(
             records,
             chunk_indices=chunk_indices,
-            risk_ids=[r["risk_id"] for r in risks],
+            risk_ids=risk_id_list,
             messages=messages,
             verdicts=verdicts,
             duration_ms=duration_ms,
@@ -437,7 +512,7 @@ def synthesize_causal_chain(
     chain = _downgrade_empty_chain(results[0] if results else None, risk_match.risk_id)
 
     if records is not None:
-        first_chunk = risk_match.evidence[0].chunk_index if risk_match.evidence else -1
+        first_chunk = next((e.chunk_index for e in risk_match.evidence if e.chunk_index is not None), -1)
         number = next_call_number(records, counts=_counts_causal)
         records.append(
             LLMCallRecord(

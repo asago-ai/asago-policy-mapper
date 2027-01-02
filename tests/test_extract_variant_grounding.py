@@ -80,6 +80,7 @@ def _make_parent_match(chunk_index=0):
         risk_description=PARENT_DESC,
         taxonomy="ai-risk-taxonomy",
         confidence=0.85,
+        confidence_source="cross_encoder",
         grounding_confidence="high",
         accepted_by="threshold",
         evidence=[
@@ -106,6 +107,7 @@ def _make_non_parent_match():
         risk_description="Systematic bias in AI outputs.",
         taxonomy="ibm-risk-atlas",
         confidence=0.90,
+        confidence_source="cross_encoder",
         grounding_confidence="high",
         accepted_by="threshold",
         evidence=[
@@ -657,6 +659,7 @@ def test_expansion_carries_variant_taxonomy_onto_expanded_variant_risks():
         risk_name="Model bias",
         risk_description="Systematic errors.",
         confidence=0.9,
+        confidence_source="cross_encoder",
         grounding_confidence="high",
         accepted_by="threshold",
         evidence=[EvidenceSpan(text="quote", document="doc.md", chunk_index=0)],
@@ -812,7 +815,8 @@ def test_build_expansion_matches_uses_risk_lookup_and_taxonomy():
     assert m.risk_name == "Model Bias"
     assert m.risk_description == "Systematic errors."
     assert m.accepted_by == "expansion"
-    assert m.confidence == 0.0
+    assert m.confidence is None
+    assert m.confidence_source == "none"
     assert m.grounding_confidence == "high"
     assert m.taxonomy == "tax-R-001"
     assert [e.text for e in m.evidence] == ["quote"]
@@ -850,6 +854,7 @@ def test_build_found_risk_chunks_unions_candidates_and_evidence():
             risk_name="a",
             risk_description="",
             confidence=0.9,
+            confidence_source="cross_encoder",
             grounding_confidence="high",
             accepted_by="threshold",
             evidence=[EvidenceSpan(text="q", document="doc.md", chunk_index=2)],
@@ -940,6 +945,7 @@ def test_run_expansion_variant_map_routes_through_variant_grounding():
         risk_name="Model bias",
         risk_description="Systematic errors.",
         confidence=0.9,
+        confidence_source="cross_encoder",
         grounding_confidence="high",
         accepted_by="threshold",
         evidence=[EvidenceSpan(text="quote", document="doc.md", chunk_index=0)],
@@ -992,6 +998,7 @@ def test_run_expansion_without_candidates_returns_merged_unchanged():
         risk_name="Model bias",
         risk_description="Systematic errors.",
         confidence=0.9,
+        confidence_source="cross_encoder",
         grounding_confidence="high",
         accepted_by="threshold",
         evidence=[EvidenceSpan(text="quote", document="doc.md", chunk_index=0)],
