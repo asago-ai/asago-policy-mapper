@@ -295,12 +295,10 @@ def _build_prefilter(profile_path):
     try:
         profile = load_prefilter_profile(path)
         return build_prefilter(profile)
-    except (ValidationError, ValueError, OSError) as exc:
+    except (ValidationError, ValueError, OSError, RuntimeError) as exc:
         _fail_validation(f"--prefilter-profile {path}: {exc}")
     except ImportError as exc:
-        _fail_validation(
-            f"--prefilter-profile needs the decision extra (httpx); install with: uv sync --extra decision ({exc})"
-        )
+        _fail_validation(f"--prefilter-profile {path} missing provider dependency: {exc}")
 
 
 def _run_pipeline(policy_files, client, config, all_risks, retrieval, ocr, run_extraction, prefilter=None, plan=None):

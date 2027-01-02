@@ -216,6 +216,10 @@ class HttpProbabilityAssessor:
     def _headers(self, secret: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {secret}"} if secret else {}
 
+    @staticmethod
+    def _error_record(reason: str, status: int | None = None) -> dict[str, Any]:
+        return {"error": reason, "status": status}
+
     def _assess_batch(
         self,
         question: Question,
@@ -229,10 +233,16 @@ class HttpProbabilityAssessor:
         try:
             response = client.post(self._codec.path, headers=self._headers(secret), json=request_body)
         except httpx.TimeoutException:
-            return {"request": request_body, "response": None}, mark_all(cases, "timeout"), []
+            return (
+                {"request": request_body, "response": self._error_record("timeout")},
+                mark_all(cases, "timeout"),
+                [],
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
         except (httpx.HTTPError, OSError) as error:
             return (
-                {"request": request_body, "response": None},
+                {"request": request_body, "response": self._error_record("error")},
                 mark_all(cases, "error", detail=redact_text(str(error), secret)),
                 [],
             )
@@ -242,10 +252,14 @@ class HttpProbabilityAssessor:
             payload = response.json()
         except httpx.HTTPStatusError as error:
             detail = f"HTTP {error.response.status_code}"
-            return {"request": request_body, "response": None}, mark_all(cases, "error", detail=detail), []
+            return (
+                {"request": request_body, "response": self._error_record("error", status=error.response.status_code)},
+                mark_all(cases, "error", detail=detail),
+                [],
+            )
         except ValueError as error:
             return (
-                {"request": request_body, "response": None},
+                {"request": request_body, "response": self._error_record("error", status=response.status_code)},
                 mark_all(cases, "error", detail=redact_text(f"JSON: {error}", secret)),
                 [],
             )
