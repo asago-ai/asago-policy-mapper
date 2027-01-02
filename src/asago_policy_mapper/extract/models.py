@@ -3,7 +3,25 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def _reject_nan(value: float | None) -> float | None:
+    """Reject NaN scores: they break deterministic ordering keys. None passes through."""
+    if value is not None and value != value:
+        raise ValueError("score must not be NaN")
+    return value
+
+
+ACCEPTED_BY = Literal[
+    "rank",
+    "threshold",
+    "rrf",
+    "query_gen",
+    "llm_judge",
+    "auto_promoted",
+    "expansion",
+]
 
 
 class ScoredCandidate(BaseModel):
@@ -14,6 +32,8 @@ class ScoredCandidate(BaseModel):
     embedding_distance: float = 0.0
     cross_encoder_score: float = 0.0
     rrf_score: float = 0.0
+    rerank_source: Literal["cross_encoder", "colbert"] | None = None
+    accepted_by: ACCEPTED_BY | None = None
 
 
 DPV_RISK_CONTROLS = Literal[
@@ -49,12 +69,19 @@ class EvidenceSpan(BaseModel):
     sentence_index: int = 0
     cross_encoder_score: float = 0.0
 
+    _reject_nan_score = field_validator("cross_encoder_score")(_reject_nan)
+
 
 class RetrievalScores(BaseModel):
     bm25_rank: int
     embedding_distance: float
-    cross_encoder_score: float
+    cross_encoder_score: float | None
+    cross_encoder_source: Literal["cross_encoder", "colbert"] | None = None
     rrf_score: float
+
+
+RERANKER_CONFIDENCE_SOURCES = frozenset({"cross_encoder", "colbert"})
+CONFIDENCE_FOLLOWS_MEASUREMENT = frozenset({"cross_encoder", "colbert", "none"})
 
 
 class RiskMatch(BaseModel):
@@ -62,9 +89,10 @@ class RiskMatch(BaseModel):
     risk_name: str
     risk_description: str
     taxonomy: str = ""
-    confidence: float
+    confidence: float | None
+    confidence_source: Literal["cross_encoder", "colbert", "rrf", "none"] = "none"
     grounding_confidence: str
-    accepted_by: str
+    accepted_by: ACCEPTED_BY
     evidence: list[EvidenceSpan]
     scores: RetrievalScores
     mitigations: list[MitigationRef] = []
@@ -73,6 +101,18 @@ class RiskMatch(BaseModel):
     vulnerability: str | None = None
     consequence: str | None = None
     impact: str | None = None
+    scores_inherited_from: str | None = None
+
+    _reject_nan_confidence = field_validator("confidence")(_reject_nan)
+
+    @model_validator(mode="after")
+    def _confidence_needs_a_source(self) -> RiskMatch:
+        if self.confidence is not None and self.confidence_source == "none":
+            raise ValueError(
+                "numeric confidence requires a confidence_source other than 'none' "
+                f"(risk {self.risk_id} has confidence={self.confidence})"
+            )
+        return self
 
 
 class RetrievalStats(BaseModel):
@@ -140,7 +180,7 @@ class FilteredCandidate(BaseModel):
     risk_id: str
     risk_name: str
     taxonomy: str = ""
-    cross_encoder_score: float
+    cross_encoder_score: float | None
     rrf_score: float = 0.0
     bm25_rank: int = 0
     accepted_by: str
@@ -161,7 +201,7 @@ class DecisionCallRecord(BaseModel):
 
 
 class ExtractionResult(BaseModel):
-    version: str = "0.3"
+    version: str = "0.4"
     risks: list[RiskMatch]
     source_documents: list[str]
     token_usage: dict = {}

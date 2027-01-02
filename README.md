@@ -13,7 +13,7 @@ This software takes raw, unstructured policy documents and produces a **risk lan
 - **Risk identification** — Identifies Nexus risk IDs (e.g., `atlas-hallucination`, `air-2024-0042`, `nist-ms-2.5`) directly from policy text
 - **Cross-taxonomy mapping** — A static SSSOM mapping (`src/asago_policy_mapper/data/risk_to_category.sssom.tsv`) maps extracted risks to category-level taxonomies (NIST AI RMF, OWASP Top 10 LLM, OWASP ASI, AILuminate)
 - **Evidence grounding** — Each identified risk is grounded to specific passages in the source document, providing traceability from risk to policy text
-- **Confidence scoring** — Each risk mapping includes a confidence score, enabling human review of uncertain mappings
+- **Confidence scoring** — Each risk mapping carries the score that selected it and a `confidence_source` label (`cross_encoder`, `colbert`, `rrf`, or `none`); null confidence means no score was calculated for that candidate, so human review can target genuinely unscored mappings
 
 ### Example
 
@@ -283,6 +283,10 @@ The result metadata also carries `metadata.run_plan`: the requested retrieval se
 
 `--prefilter-profile PATH` (env var `POLICY_MAPPER_PREFILTER_PROFILE`) turns on the opt-in pre-grounding filter. The profile is a YAML mapping of the HTTP probability endpoint's fields (`base_url`, `model`, `api_key_env`, `timeout_s`, `max_batch`) plus `threshold`; the API key itself is read from the environment variable named by `api_key_env`, never from the profile. `base_url` must be an http(s) URL with a host, `timeout_s` must be greater than 0, and an offsite endpoint whose `api_key_env` variable is unset fails at load. The filter runs once per chunk over the accepted candidates after the judge, using exactly the grounding context, and drops candidates whose grounding probability is at or below the threshold; timeouts, invalid answers and assessor exceptions keep the candidate (fail-open). It requires grounding (it is refused with `--no-grounding`) and the `decision` extra. With the filter on, the result carries `decision_calls` (the exact request bodies, without credentials, and the decision log for each chunk; a request the assessor built for the record instead of sending — a replayed run, or a chunk where the assessor failed before sending — has the call record's `synthesized` field set to true, so the body itself stays exactly the request data) and drops in `grounding_filtered_candidates` with `dropped_by: "prefilter"`, their score and the rule's reason; `retrieval_stats.prefilter_dropped` counts them, and `retrieval_stats.grounding_filtered` counts only candidates grounding itself rejected (the two never overlap); `metadata.prefilter` records the assessor, rule, threshold, endpoint host, offsite flag and fields sent. A run with no documents or an empty risk catalog short-circuits before the filter stage and carries none of these fields; a filter-on run with nothing to assess carries `decision_calls` as an empty list and `prefilter_ran: true`, the same presence convention `retrieval_stats.prefilter_dropped` uses. Expansion is not blacklisted: `expansion_stats.prefilter_reentered` counts dropped catalog ids expansion proposes again, `prefilter_reentered_grounded` those that then grounded, and `prefilter_reentered_parents` dropped synthetic parents (a dropped parent counts as its member variant ids). With the filter off, none of these fields appear and the output is unchanged. `--no-prefilter` turns the filter off, overriding both `POLICY_MAPPER_PREFILTER_PROFILE` and `--prefilter-profile`.
 
+For Jev-protocol (System One Noul) endpoints — TypeSafe's hosted API or any self-hosted Jev-compatible server — `asago_policy_mapper.assessors.jev` provides `JevProbabilityAssessor` over `ProbabilityEndpoint`, translating `{context, cases}` onto `POST /v1/systemone` (chunk context as `state`, one Noul question per case keyed by risk id, and `answers[qid].noul` read back as the score). Like `http`, `provider: jev` requires explicit `base_url`, `model`, and `api_key_env` (for TypeSafe's hosted endpoint, set `base_url: https://api.typesafe.ai`, `model: jev-latest`, `api_key_env: POLICY_MAPPER_JEV_API_KEY`); the key travels in the `Authorization: Bearer` header only, never in a request body or a log. A 200 response carrying an `error` object instead of `answers` marks every case as an error with the error text in the detail; ids in the answers that were not asked are recorded in `unmatched_ids` with the credential redacted, and the mapping declares its `fields_sent` (chunk context, question, criterion, risk name, risk description) so `metadata.prefilter` reports the actual exchange.
+
+Each risk records how it was accepted (`accepted_by`: `rank`, `threshold`, `rrf`, `query_gen`, `llm_judge`, `auto_promoted`, or `expansion`) and where its confidence came from (`confidence_source`: `cross_encoder`, `colbert`, `rrf`, or `none`). RRF values are ranking scores, not calibrated confidences; null confidence means the score was never calculated for that candidate.
+
 ### Evaluate against ground truth
 
 ```bash
@@ -346,6 +350,22 @@ uv run asago-policy-mapper extract policy.pdf -o output/ \
 uv run asago-policy-mapper extract policy.pdf -o output/ \
   --prefilter-profile prefilter.yaml \
   --base-url <url> --model <model>
+
+# Jev (TypeSafe System One) prefilter: construct the mapping in Python and
+# pass it as the assessor. --prefilter-profile stays generic (it always
+# builds the {context, items} HTTP assessor); the Jev classes translate
+# onto POST /v1/systemone. The API key is read from the env var named by
+# api_key_env (default POLICY_MAPPER_JEV_API_KEY) at runtime, never from
+# code or a profile:
+#
+#   from asago_policy_mapper.assessors.http_probability import ProbabilityEndpoint
+#   from asago_policy_mapper.assessors.jev import JevProbabilityAssessor
+#   from asago_policy_mapper.extract.pipeline import GroundingPrefilter
+#   from asago_policy_mapper.screening import DropThreshold
+#
+#   endpoint = ProbabilityEndpoint(base_url="https://api.typesafe.ai", model="jev-latest", api_key_env="POLICY_MAPPER_JEV_API_KEY")
+#   assessor = JevProbabilityAssessor(endpoint)
+#   prefilter = GroundingPrefilter(assessor=assessor, rule=DropThreshold(assessor, threshold=0.10))
 
 # Rebuild mitigation index (after data file changes)
 python scripts/build_mitigation_index.py
